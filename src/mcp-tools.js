@@ -30,7 +30,7 @@ export const MCP_TOOLS = [
         },
         prompt: {
           type: 'string',
-          description: 'Self-contained task prompt (child starts with fresh context).',
+          description: 'Self-contained task prompt (child starts with fresh context, already running directly inside the target host/cwd — do not tell it to ssh into the target host).',
         },
         workspace: { type: 'string', description: "Mounted workspace id/title or 'local'." },
         host: { type: 'string', description: "Target host id/name/sshTarget or 'local'." },

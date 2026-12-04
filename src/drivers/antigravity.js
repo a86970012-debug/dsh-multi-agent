@@ -1963,23 +1963,6 @@ export class AntigravityDriver {
 
     const dshSessionId = String(options.sessionId || `ephemeral-${Date.now()}`);
     const agent = options.sessionId ? this.ctx?.agents?.get?.(options.sessionId) : undefined;
-    const expectedPresetId = this.store.getPresetId();
-    const currentPresetId = agent?.session ? this.ctx?.agentPresets?.presetForSession?.(agent.session) : expectedPresetId;
-
-    if (currentPresetId !== expectedPresetId) {
-      yield {
-        type: 'finish',
-        reason: {
-          kind: 'error',
-          failure: {
-            code: 'INVALID_REQUEST',
-            message: `External Agent sessions cannot run inside Standard mode. Switch to the "External Agent" (${expectedPresetId}) preset when starting a conversation.`,
-          },
-        },
-      };
-      return;
-    }
-
     const rawCwd = agent?.session?.header?.cwd;
     const route = this._resolveRoute(dshSessionId, rawCwd);
     if (!route.ok) {

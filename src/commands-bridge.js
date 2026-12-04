@@ -106,12 +106,12 @@ function normalizeAdvertisedCommands(list = []) {
 }
 
 /**
- * Manages per-agent scoped slash commands for External Agent sessions.
+ * Manages per-agent scoped slash commands for External Agent and native presets.
  *
  * Uses DSH's `agent.ctx` scoped command layer so:
- *  - `/compact` & `/goal` shadow DSH globals ONLY inside External Agent sessions;
- *  - `/btw` runs as a true ephemeral read-only side question without polluting main history;
- *  - Standard DSH sessions are completely unaffected.
+ *  - Inside External Agent sessions, `/compact`, `/btw`, `/btw-back`, and ACP commands are bound;
+ *  - Inside native DSH presets (`standard`, `ptc`, `minimal`, etc.), only `/btw` and `/btw-back`
+ *    are bound with `onlyIfMissing` so native `/compact`, `/goal`, and `/plan` stay untouched.
  */
 export class CommandsBridge {
   constructor({ ctx, store, driver = null, drivers = null, onOpenSubagent = null, subagentBridge = null, logger = console }) {
@@ -160,13 +160,14 @@ export class CommandsBridge {
     return this.driver;
   }
 
-  _buildCommandSpecs() {
+  _buildCommandSpecs({ includeExternalCommands = true } = {}) {
     const specs = [
       {
         definitionId: 'dsh-agent-bridge:btw',
         name: 'btw',
         description: 'Open a read-only [BTW] side conversation in the right sidebar (supports @codex, @deepseek, @gemini, and @host)',
         input: { hint: '[@codex/@deepseek/@gemini] [@host] <question>' },
+        onlyIfMissing: !includeExternalCommands,
         handler: async ({ agent, rawInput }) => {
           const raw = String(rawInput || '').trim();
           const sid = String(agent?.id || agent?.session?.id || '');
@@ -229,6 +230,7 @@ export class CommandsBridge {
         name: 'btw-back',
         description: 'Send the latest [BTW] side conversation answer back to the main conversation',
         input: { hint: '[optional follow-up note for main thread]' },
+        onlyIfMissing: !includeExternalCommands,
         handler: async ({ agent, rawInput }) => {
           const sid = String(agent?.id || agent?.session?.id || '');
           if (!this.subagentBridge || !sid) {
@@ -253,29 +255,34 @@ export class CommandsBridge {
           }
         },
       },
-      {
-        definitionId: 'dsh-agent-bridge:compact',
-        name: 'compact',
-        description: 'Compact the current external agent (Antigravity / Codex) conversation context',
-        input: { hint: '[optional focus to preserve]' },
-        handler: async ({ agent, rawInput, signal }) => {
-          try {
-            const targetDriver = this._resolveDriverForCompact(agent);
-            if (!targetDriver || typeof targetDriver.runCompact !== 'function') {
-              return { kind: 'error', text: 'No enabled external agent engine supports /compact.' };
-            }
-            const res = await targetDriver.runCompact({
-              agent,
-              instructions: String(rawInput || '').trim(),
-              signal,
-            });
-            return { kind: 'success', text: res.text };
-          } catch (err) {
-            return { kind: 'error', text: err?.message || String(err) };
-          }
-        },
-      },
     ];
+
+    if (!includeExternalCommands) {
+      return specs;
+    }
+
+    specs.push({
+      definitionId: 'dsh-agent-bridge:compact',
+      name: 'compact',
+      description: 'Compact the current external agent (Antigravity / Codex) conversation context',
+      input: { hint: '[optional focus to preserve]' },
+      handler: async ({ agent, rawInput, signal }) => {
+        try {
+          const targetDriver = this._resolveDriverForCompact(agent);
+          if (!targetDriver || typeof targetDriver.runCompact !== 'function') {
+            return { kind: 'error', text: 'No enabled external agent engine supports /compact.' };
+          }
+          const res = await targetDriver.runCompact({
+            agent,
+            instructions: String(rawInput || '').trim(),
+            signal,
+          });
+          return { kind: 'success', text: res.text };
+        } catch (err) {
+          return { kind: 'error', text: err?.message || String(err) };
+        }
+      },
+    });
 
     for (const cmd of this.dynamicCommands) {
       specs.push({
@@ -350,17 +357,19 @@ export class CommandsBridge {
     const nextSig = next.map((c) => c.name).sort().join(',');
     if (prevSig === nextSig) return;
     this.dynamicCommands = next;
-    // Re-sync already bound agents so newly discovered skills/commands appear in `/` popup
-    for (const agent of [...this.boundAgents.keys()]) {
-      this.syncAgent(agent, this.store.getPresetId(), { force: true });
+    // Re-sync already bound External Agent sessions so newly discovered skills/commands appear in `/` popup
+    for (const [agent, entry] of [...this.boundAgents.entries()]) {
+      if (entry?.mode === 'full') {
+        this.syncAgent(agent, this.store.getPresetId(), { force: true });
+      }
     }
   }
 
-  _registerOnAgent(agent) {
+  _registerOnAgent(agent, { includeExternalCommands = true } = {}) {
     const agentCtx = agent?.ctx;
     if (!agentCtx) return null;
 
-    const specs = this._buildCommandSpecs();
+    const specs = this._buildCommandSpecs({ includeExternalCommands });
     const disposers = [];
 
     const registerAll = (cmdService, target) => {
@@ -411,11 +420,22 @@ export class CommandsBridge {
       ? presetIdOverride
       : (agent.session ? this.ctx?.agentPresets?.presetForSession?.(agent.session) : null);
 
-    const shouldBind = presetId === extPresetId && this._anyDriverEnabled();
-    const existing = this.boundAgents.get(agent);
-    const sig = this.dynamicCommands.map((c) => c.name).sort().join(',');
+    const sid = String(agent.id || agent.session?.id || '');
+    const enabled = this._anyDriverEnabled();
+    const isExternalPreset = presetId === extPresetId;
+    const isBtwChild = Boolean(sid && this.subagentBridge?.isBtwChild?.(sid));
+    const mode = !enabled
+      ? 'none'
+      : isExternalPreset
+        ? 'full'
+        : (!isBtwChild && this.subagentBridge?.canSpawnNativeBtw?.() ? 'btw-only' : 'none');
 
-    if (!shouldBind) {
+    const existing = this.boundAgents.get(agent);
+    const sig = mode === 'full'
+      ? `full:${this.dynamicCommands.map((c) => c.name).sort().join(',')}`
+      : mode;
+
+    if (mode === 'none') {
       if (existing) {
         try { existing.dispose(); } catch {}
         this.boundAgents.delete(agent);
@@ -431,9 +451,9 @@ export class CommandsBridge {
       this.boundAgents.delete(agent);
     }
 
-    const dispose = this._registerOnAgent(agent);
+    const dispose = this._registerOnAgent(agent, { includeExternalCommands: mode === 'full' });
     if (dispose) {
-      this.boundAgents.set(agent, { dispose, signature: sig });
+      this.boundAgents.set(agent, { dispose, signature: sig, mode });
     }
   }
 

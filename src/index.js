@@ -291,7 +291,43 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
   };
   ctx.effect(() => () => settleCleanup([unregisterAdapter, disposeServices]), 'dsh-agent-bridge: lifecycle');
 
-  // --- Blank-session bidirectional preset <-> model sync ---
+  // Register the 5 cross-engine/cross-host subagent tools on DSH's native `ctx.tools`
+  // so native presets (`standard`, `ptc`, `minimal`, `cordis`, etc.) can delegate to
+  // local and SSH remote `codex` / `antigravity` (and `dsh`) on equal footing.
+  let nativeSpawnToolDef = null;
+  ctx.inject(['tools'], (toolsCtx) => {
+    const reg = subagentBridge.registerNativeTools(toolsCtx.tools);
+    nativeSpawnToolDef = reg.definitions.get('dsh_spawn_subagent') || null;
+    toolsCtx.effect(() => () => {
+      if (nativeSpawnToolDef === reg.definitions.get('dsh_spawn_subagent')) {
+        nativeSpawnToolDef = null;
+      }
+      reg.dispose();
+    }, 'dsh-agent-bridge: native subagent tools');
+  });
+
+  ctx.inject(['tools', 'systemPrompt'], (spCtx) => {
+    if (typeof spCtx.systemPrompt?.section !== 'function') return;
+    const order = typeof spCtx.systemPrompt.getSectionOrder === 'function'
+      ? spCtx.systemPrompt.getSectionOrder('TOOL_SUBAGENT')
+      : 2800;
+    const disposeSection = spCtx.systemPrompt.section({
+      name: 'plugin:dsh-multi-agent:subagents',
+      order,
+      interpolate: false,
+      text: (context) => {
+        if (!nativeSpawnToolDef || !context?.toolSet) return '';
+        return spCtx.tools.get('dsh_spawn_subagent', context.scope, context.toolSet) === nativeSpawnToolDef
+          ? subagentBridge.getNativeToolPromptGuidance()
+          : '';
+      },
+    });
+    if (typeof disposeSection === 'function') {
+      spCtx.effect(() => disposeSection, 'dsh-agent-bridge: native subagent prompt');
+    }
+  });
+
+  // --- Blank-session default external model selection (no forced pull-back) ---
   const syncingSessions = new Set();
 
   const isBlankSession = (agent) => {
@@ -310,63 +346,6 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
     return null;
   };
 
-  const anyExternalEnabled = () => antigravity.isEnabled() || codex.isEnabled();
-
-  const findFallbackStandardModel = async () => {
-    try {
-      const defaultModelSvc = ctx.get?.('agentDefaultModel');
-      const def = defaultModelSvc?.currentSelection?.();
-      if (def?.provider && !externalProviders.has(def.provider)) {
-        return def;
-      }
-      if (typeof ctx.llm?.listProviders === 'function' && typeof ctx.llm?.listModels === 'function') {
-        const providers = ctx.llm.listProviders() || [];
-        const nonExt = [];
-        for (const p of providers) {
-          const pid = typeof p === 'string' ? p : p?.id;
-          if (!pid || externalProviders.has(pid)) continue;
-          try {
-            const models = await ctx.llm.listModels(pid);
-            if (Array.isArray(models)) {
-              for (const m of models) {
-                if (m?.provider && !externalProviders.has(m.provider)) nonExt.push(m);
-              }
-            }
-          } catch {}
-        }
-        const preferred = nonExt.find((m) => /deepseek/i.test(m.provider)) || nonExt[0];
-        if (preferred) {
-          return { provider: preferred.provider, model: preferred.id };
-        }
-      } else if (typeof ctx.llm?.listModels === 'function') {
-        const all = await ctx.llm.listModels();
-        if (Array.isArray(all)) {
-          const nonExt = all.filter((m) => m?.provider && !externalProviders.has(m.provider));
-          const preferred = nonExt.find((m) => /deepseek/i.test(m.provider)) || nonExt[0];
-          if (preferred) {
-            return { provider: preferred.provider, model: preferred.id };
-          }
-        }
-      }
-    } catch {}
-    return null;
-  };
-
-  const findStandardPresetId = async () => {
-    try {
-      const extId = store.getPresetId();
-      const presets = ctx.agentPresets;
-      if (!presets) return null;
-      const raw = typeof presets.list === 'function' ? await presets.list() : [];
-      const list = Array.isArray(raw) ? raw : [];
-      const standard = list.find((p) => p?.id && p.id !== extId && p.id === 'default')
-        || list.find((p) => p?.id && p.id !== extId);
-      return standard?.id ?? null;
-    } catch {
-      return null;
-    }
-  };
-
   const withSyncGuard = (sid, fn) => {
     if (!sid || syncingSessions.has(sid)) return;
     syncingSessions.add(sid);
@@ -381,18 +360,11 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
   const ensureModelMatchesPreset = async (agent, presetId) => {
     if (!agent || !isBlankSession(agent)) return;
     const extPresetId = store.getPresetId();
+    if (presetId !== extPresetId) return;
     const cur = agent.model?.current?.();
-
-    if (presetId === extPresetId) {
-      if (!cur?.provider || !externalProviders.has(cur.provider)) {
-        const extSel = getDefaultExternalSelection();
-        if (extSel) agent.model?.select?.(extSel);
-      }
-    } else if (cur?.provider && externalProviders.has(cur.provider)) {
-      const fallback = await findFallbackStandardModel();
-      if (fallback) {
-        agent.model?.select?.(fallback);
-      }
+    if (!cur?.provider || !externalProviders.has(cur.provider)) {
+      const extSel = getDefaultExternalSelection();
+      if (extSel) agent.model?.select?.(extSel);
     }
   };
 
@@ -401,7 +373,6 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
       const agent = ev?.agent || ev;
       if (!agent?.session) return;
       const sid = String(agent.id || agent.session.id || '');
-      const extPresetId = store.getPresetId();
       const pid = ctx.agentPresets?.presetForSession?.(agent.session) ?? null;
       commandsBridge.syncAgent(agent, pid);
 
@@ -494,32 +465,6 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
       if (!isBlankSession(agent)) return;
       // Never override preset/model on managed DSH subagent child sessions
       if (subagentBridge.isChildSession(agent, sid)) return;
-      const rawCwd = agent.session.header?.cwd || ev?.source?.cwd;
-      const route = mountManager.resolveRouteForCwd(rawCwd);
-      const curModel = agent.model?.current?.();
-
-      if (
-        pid !== extPresetId &&
-        anyExternalEnabled() &&
-        ((route.ok && route.isRemote) || (curModel?.provider && externalProviders.has(curModel.provider)))
-      ) {
-        if (typeof ctx.agentPresets?.select === 'function') {
-          withSyncGuard(sid, () => new Promise((resolve) => {
-            setImmediate(() => {
-              ctx.agentPresets
-                .select(agent, extPresetId)
-                .then(() => {
-                  commandsBridge.syncAgent(agent, extPresetId);
-                  return ensureModelMatchesPreset(agent, extPresetId);
-                })
-                .catch(() => {})
-                .finally(resolve);
-            });
-          }));
-          return;
-        }
-      }
-
       withSyncGuard(sid, () => ensureModelMatchesPreset(agent, pid));
     } catch {}
   });
@@ -545,42 +490,6 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
       commandsBridge.syncAgent(agent, presetId);
       if (!isBlankSession(agent) || subagentBridge.isChildSession(agent, sid)) return;
       withSyncGuard(sid, () => ensureModelMatchesPreset(agent, presetId));
-    } catch {}
-  });
-
-  ctx.on('session/event', (sessionOrEv, maybeEvent) => {
-    try {
-      const event = maybeEvent || sessionOrEv;
-      const session = maybeEvent ? sessionOrEv : null;
-      if (event?.type !== 'model/selection') return;
-      const sid = session?.id || event?.sessionId;
-      const agent = sid ? ctx.agents.get(sid) : undefined;
-      if (!agent || !isBlankSession(agent) || syncingSessions.has(sid) || subagentBridge.isChildSession(agent, sid)) return;
-
-      const selectedProvider = event.data?.provider;
-      const extPresetId = store.getPresetId();
-      const curPresetId = ctx.agentPresets?.presetForSession?.(agent.session) ?? null;
-
-      if (selectedProvider && externalProviders.has(selectedProvider)) {
-        if (curPresetId !== extPresetId && typeof ctx.agentPresets?.select === 'function') {
-          withSyncGuard(sid, () => new Promise((resolve) => {
-            setImmediate(() => {
-              ctx.agentPresets.select(agent, extPresetId).catch(() => {}).finally(resolve);
-            });
-          }));
-        }
-      } else if (selectedProvider && !externalProviders.has(selectedProvider)) {
-        const route = mountManager.resolveRouteForCwd(agent.session?.header?.cwd);
-        // If user explicitly switched to a non-external model in a local folder, switch out of external preset
-        if (curPresetId === extPresetId && !(route.ok && route.isRemote)) {
-          withSyncGuard(sid, async () => {
-            const stdPreset = await findStandardPresetId();
-            if (stdPreset && typeof ctx.agentPresets?.select === 'function') {
-              await ctx.agentPresets.select(agent, stdPreset).catch(() => {});
-            }
-          });
-        }
-      }
     } catch {}
   });
 

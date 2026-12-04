@@ -1840,23 +1840,23 @@ try {
     await new Promise((r) => setTimeout(r, 70));
     assert.equal(fakeAgent._model.provider, 'antigravity');
 
-    // Switching back to standard preset switches model away from antigravity
-    activePreset = 'default';
+    // Switching back to standard preset keeps the user's selected external model (no forced pull-back)
+    activePreset = 'standard';
     for (const fn of eventListeners.get('agent-preset/selected') || []) {
-      fn('sess-blank', 'default');
+      fn('sess-blank', 'standard');
     }
     await new Promise((r) => setTimeout(r, 70));
-    assert.equal(fakeAgent._model.provider, 'deepseek');
+    assert.equal(fakeAgent._model.provider, 'antigravity');
 
-    // Selecting antigravity model on blank session auto-switches preset to external-agent
+    // Selecting antigravity model on a blank standard session keeps standard preset
     fakeAgent._model = { provider: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' };
     for (const fn of eventListeners.get('session/event') || []) {
       fn(fakeAgent.session, { type: 'model/selection', data: { provider: 'antigravity', model: 'gemini-4-neon' } });
     }
     await new Promise((r) => setTimeout(r, 70));
-    assert.equal(activePreset, 'external-agent');
+    assert.equal(activePreset, 'standard');
 
-    // Unauthenticated stream call fails cleanly with INVALID_REQUEST
+    // External model inside standard preset is NOT blocked by preset guard (proceeds to auth check)
     const prepared = await registeredAdapter.prepareCall('antigravity', 'gemini-4-neon');
     assert.equal(prepared.model.reasoning.efforts.length, 4);
     const chunks = [];
@@ -1871,6 +1871,20 @@ try {
     assert.equal(chunks[chunks.length - 1].reason.kind, 'error');
     assert.equal(chunks[chunks.length - 1].reason.failure.code, 'INVALID_REQUEST');
     assert.match(chunks[chunks.length - 1].reason.failure.message, /not signed in/i);
+
+    const preparedCodex = await registeredAdapter.prepareCall('codex', 'gpt-6.2-sol');
+    const codexChunks = [];
+    for await (const c of preparedCodex.stream({
+      sessionId: 'sess-blank',
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'low',
+      messages: [{ role: 'user', content: 'hello' }],
+    })) {
+      codexChunks.push(c);
+    }
+    assert.equal(codexChunks[codexChunks.length - 1].reason.kind, 'error');
+    assert.equal(codexChunks[codexChunks.length - 1].reason.failure.code, 'INVALID_REQUEST');
+    assert.match(codexChunks[codexChunks.length - 1].reason.failure.message, /not signed in/i);
   });
 
   await test('CommandsBridge registers per-agent scoped /btw, /compact, Antigravity commands, and dynamic updates', async () => {
@@ -1942,9 +1956,9 @@ try {
       onOpenSubagent: (ev) => openedSubagents.push(ev),
     });
 
-    // Standard preset -> should NOT bind Antigravity commands
-    bridge.syncAgent(fakeAgent, 'default');
-    assert.equal(registered.size, 0);
+    // Standard preset -> binds only /btw and /btw-back (onlyIfMissing), never /compact, /goal, or ACP commands
+    bridge.syncAgent(fakeAgent, 'standard');
+    assert.deepEqual([...registered.keys()].sort(), ['btw', 'btw-back']);
 
     // External preset -> binds /btw, /compact, /goal, /grill-me, /learn, /boost, etc.
     bridge.syncAgent(fakeAgent, 'external-agent');
@@ -1986,8 +2000,19 @@ try {
     assert.ok(registered.has('custom-physics-skill'));
     assert.equal(registered.has('plan'), false);
 
-    // Switching back to standard preset cleanly unregisters all scoped commands
-    bridge.syncAgent(fakeAgent, 'default');
+    // Switching back to standard preset keeps only /btw and /btw-back and drops external commands
+    bridge.syncAgent(fakeAgent, 'standard');
+    assert.deepEqual([...registered.keys()].sort(), ['btw', 'btw-back']);
+
+    // Dynamic available_commands_update must NOT promote a native-preset agent to full external commands
+    bridge.updateAdvertisedCommands([
+      { name: 'another-acp-skill', description: 'Should not appear on standard preset' },
+    ]);
+    assert.deepEqual([...registered.keys()].sort(), ['btw', 'btw-back']);
+
+    // BTW child sessions do not receive /btw in native presets
+    fakeSubagentBridge.isBtwChild = (id) => id === 'sess-cmd';
+    bridge.syncAgent(fakeAgent, 'standard');
     assert.equal(registered.size, 0);
     bridge.dispose();
   });
@@ -10393,6 +10418,338 @@ try {
     assert.equal(followups[0].source.kind, 'subagent-settled');
     assert.equal(followups[0].source.stopReason, 'completed');
     assert.ok(typeof followups[0].source.summary === 'string' && followups[0].source.summary.length > 0);
+  });
+
+  await test('Native parity: ctx.tools exposes 5 dsh_* subagent tools under strict Cordis proxy with dynamic when/depth/PTC checks', async () => {
+    const dataDir = path.join(tmpRoot, 'native-parity-tools');
+    const localWs = path.join(tmpRoot, 'native-parity-ws');
+    const overrideWs = path.join(tmpRoot, 'native-parity-override');
+    fs.mkdirSync(localWs, { recursive: true });
+    fs.mkdirSync(overrideWs, { recursive: true });
+
+    const preStore = new BridgeStore({ dataDir });
+    preStore.upsertHost({ id: 'remote-a', name: 'RemoteA', type: 'ssh', sshTarget: 'remote-a' });
+    const remoteAnchor = preStore.getAnchorDir('remote-a', 'mnt-work');
+    fs.mkdirSync(remoteAnchor, { recursive: true });
+    preStore.addMountRecord({
+      id: 'mnt-work',
+      hostId: 'remote-a',
+      title: 'RemoteA · Work',
+      remotePath: '/home/dev/work',
+      localAnchor: remoteAnchor,
+    });
+    preStore.config.engines.codex.enabled = true;
+    preStore.config.engines.antigravity.enabled = true;
+    preStore.saveConfig();
+    // Seed Codex auth markers on both local and remote-a
+    const localCodexAuth = preStore.getAuthDirForHost(preStore.getLocalHost(), 'codex');
+    fs.mkdirSync(localCodexAuth, { recursive: true });
+    fs.writeFileSync(path.join(localCodexAuth, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-test-local' }));
+    preStore.setAuthRecord('local', 'codex', { status: 'logged_in', method: 'api-key', updatedAt: new Date().toISOString() });
+    preStore.setAuthRecord('remote-a', 'codex', { status: 'logged_in', method: 'api-key', updatedAt: new Date().toISOString() });
+
+    const registeredTools = new Map();
+    const promptSections = new Map();
+    const effectCleanups = [];
+    const startedActivations = [];
+    const sentMessages = [];
+    let maxDepthValue = 1;
+    let resolveChildTurn;
+
+    const nativeParent = {
+      id: 'std-parent-1',
+      status: 'running',
+      session: { id: 'std-parent-1', header: { id: 'std-parent-1', cwd: localWs, origin: 'user', delegationDepth: 0 } },
+      model: {
+        _cur: { provider: 'deepseek-account', model: 'deepseek-chat' },
+        current() { return this._cur; },
+        select(next) { this._cur = next; },
+      },
+      options: { provider: 'deepseek-account', model: 'deepseek-chat', subagentDepth: 0 },
+    };
+    const remoteStdParent = {
+      id: 'std-remote-1',
+      status: 'idle',
+      session: { id: 'std-remote-1', header: { id: 'std-remote-1', cwd: remoteAnchor, origin: 'user', delegationDepth: 0 } },
+      model: {
+        _cur: { provider: 'codex', model: 'gpt-6.2-sol' },
+        current() { return this._cur; },
+        select(next) { this._cur = next; },
+      },
+      options: { provider: 'codex', model: 'gpt-6.2-sol', subagentDepth: 0 },
+    };
+    const agentsMap = new Map([
+      [nativeParent.id, nativeParent],
+      [remoteStdParent.id, remoteStdParent],
+    ]);
+    let presetSelectCalls = 0;
+    const services = {
+      llm: {
+        registerAdapter() { return () => {}; },
+        listProviders() { return [{ id: 'deepseek-account', name: 'DeepSeek' }, { id: 'codex', name: 'Codex' }, { id: 'antigravity', name: 'Antigravity' }]; },
+        async listModels(pid) {
+          if (pid === 'deepseek-account') return [{ provider: 'deepseek-account', id: 'deepseek-chat', name: 'DeepSeek Chat' }];
+          return [];
+        },
+      },
+      agents: {
+        get(id) { return agentsMap.get(id); },
+        turnBoundaryOf() { return { openTurnStartSeq: null, lastTurn: 0 }; },
+      },
+      agentPresets: {
+        presetForSession() { return 'standard'; },
+        list() { return [{ id: 'ptc' }, { id: 'default' }, { id: 'standard' }, { id: 'external-agent' }]; },
+        async select() { presetSelectCalls++; },
+      },
+      subagents: {
+        getProvider(name) { return name === 'spawn' ? { name: 'spawn' } : undefined; },
+        resolveMaxDepth() { return maxDepthValue; },
+        async startActivation(spec) {
+          startedActivations.push(spec);
+          return {
+            childId: spec.childId,
+            name: spec.name || `agent-${startedActivations.length}`,
+            result: new Promise((resolve) => { resolveChildTurn = resolve; }),
+            dispose() {},
+          };
+        },
+        async sendMessage(_parent, childId, blocks) {
+          sentMessages.push({ childId, text: blocks[0]?.text });
+          return 'msg-parity-1';
+        },
+      },
+      tools: {
+        register(def, opts = {}) {
+          registeredTools.set(def.name, { def, when: opts.when });
+          return () => { registeredTools.delete(def.name); };
+        },
+        get(name, _scope, toolSet) {
+          if (toolSet) return toolSet.get(name);
+          return registeredTools.get(name)?.def;
+        },
+      },
+      systemPrompt: {
+        getSectionOrder(key) { return key === 'TOOL_SUBAGENT' ? 2800 : 1000; },
+        section(sec) {
+          promptSections.set(sec.name, sec);
+          return () => { promptSections.delete(sec.name); };
+        },
+      },
+    };
+    const eventHandlers = new Map();
+    const makeStrictCtx = (allowed) => {
+      const allowedSet = new Set(allowed);
+      const base = {
+        logger: { info() {}, warn() {}, error() {} },
+        get(key) { return services[key]; },
+        inject(deps, cb) {
+          if (deps.every((d) => services[d])) {
+            cb(makeStrictCtx([...allowedSet, ...deps]));
+          }
+        },
+        effect(fn) {
+          const dispose = fn();
+          if (typeof dispose === 'function') effectCleanups.push(dispose);
+          return () => { if (typeof dispose === 'function') dispose(); };
+        },
+        on(ev, fn) {
+          if (!eventHandlers.has(ev)) eventHandlers.set(ev, []);
+          eventHandlers.get(ev).push(fn);
+        },
+        emit() {},
+      };
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (typeof prop === 'symbol' || prop in target) return Reflect.get(target, prop, receiver);
+          if (allowedSet.has(prop)) return services[prop];
+          throw new Error(`cannot get property "${String(prop)}" without inject`);
+        },
+      });
+    };
+
+    const strictCtx = makeStrictCtx(['llm', 'agents', 'agentPresets']);
+    applyPlugin(strictCtx, { dataDir });
+
+    // 1. Exactly the 5 subagent tools are registered (no dsh_schedule / dsh_job duplication)
+    assert.deepEqual(
+      [...registeredTools.keys()].sort(),
+      ['dsh_list_subagents', 'dsh_list_targets', 'dsh_send_subagent_message', 'dsh_spawn_subagent', 'dsh_wait_subagent']
+    );
+
+    // 2. Every registered tool has explicit parameter types & PTC-compatible output.schema
+    for (const [toolName, { def }] of registeredTools) {
+      assert.equal(def.parameters.type, 'object', `${toolName} parameters root must be object`);
+      assert.deepEqual(def.output.schema, { type: 'object', additionalProperties: true });
+      assert.equal(typeof def.output.render, 'function');
+      for (const [pk, prop] of Object.entries(def.parameters.properties || {})) {
+        assert.ok(typeof prop.type === 'string', `${toolName}.${pk} missing type`);
+        if (prop.type === 'array') assert.ok(prop.items && typeof prop.items.type === 'string', `${toolName}.${pk} missing items.type`);
+      }
+      assert.equal(def.isConcurrencySafe(), toolName !== 'dsh_send_subagent_message');
+    }
+
+    // 3. `when` gate hides tools from external providers, depth >= maxDepth, and shows for native models
+    const spawnEntry = registeredTools.get('dsh_spawn_subagent');
+    assert.equal(spawnEntry.when({ agent: nativeParent, modelSelection: { provider: 'deepseek-account', model: 'deepseek-chat' } }), true);
+    assert.equal(spawnEntry.when({ agent: nativeParent, modelSelection: { provider: 'codex', model: 'gpt-6.2-sol' } }), false);
+    assert.equal(spawnEntry.when({ agent: nativeParent, modelSelection: { provider: 'antigravity', model: 'gemini-4-neon' } }), false);
+
+    const depth1Child = {
+      id: 'child-depth-1',
+      session: { id: 'child-depth-1', header: { id: 'child-depth-1', cwd: localWs, origin: 'subagent', delegationDepth: 1 } },
+      model: { current: () => ({ provider: 'deepseek-account', model: 'deepseek-chat' }) },
+      options: { subagentDepth: 1 },
+    };
+    assert.equal(spawnEntry.when({ agent: depth1Child, modelSelection: { provider: 'deepseek-account', model: 'deepseek-chat' } }), false);
+    maxDepthValue = 2;
+    assert.equal(spawnEntry.when({ agent: depth1Child, modelSelection: { provider: 'deepseek-account', model: 'deepseek-chat' } }), true);
+    maxDepthValue = 1;
+
+    // 4. System prompt guidance appears ONLY when dsh_spawn_subagent is in the step's toolSet
+    const sec = promptSections.get('plugin:dsh-multi-agent:subagents');
+    assert.ok(sec);
+    assert.equal(sec.text({ scope: nativeParent, toolSet: undefined }), '');
+    assert.equal(sec.text({ scope: nativeParent, toolSet: new Map() }), '');
+    assert.match(sec.text({ scope: nativeParent, toolSet: new Map([['dsh_spawn_subagent', spawnEntry.def]]) }), /dsh_spawn_subagent/);
+
+    // 5. Blank remote session created in `standard` preset stays in `standard` with `codex` (no hijack)
+    for (const fn of eventHandlers.get('agent/created') || []) fn({ agent: remoteStdParent });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(presetSelectCalls, 0);
+    assert.equal(remoteStdParent.model.current().provider, 'codex');
+
+    // 6. Native DeepSeek parent lists targets (sees local & RemoteA SSH host) and spawns remote Codex child
+    const targetsRes = await registeredTools.get('dsh_list_targets').def.execute({}, { agent: nativeParent });
+    assert.equal(targetsRes.ok, true);
+    assert.equal(targetsRes.targets.find((t) => t.target === 'dsh').defaultPreset, 'standard');
+    const remoteHostInfo = targetsRes.availableHosts.find((h) => h.hostId === 'remote-a');
+    assert.equal(remoteHostInfo?.engines.codex, true);
+
+    const spawnedRemote = await spawnEntry.def.execute(
+      { target: 'codex', host: 'RemoteA', name: 'remote-coder', prompt: 'inspect remote repo' },
+      { agent: nativeParent }
+    );
+    assert.equal(spawnedRemote.ok, true);
+    assert.equal(spawnedRemote.hostId, 'remote-a');
+    assert.equal(spawnedRemote.isRemote, true);
+    assert.equal(spawnedRemote.isCrossHost, true);
+    assert.equal(spawnedRemote.cwd, '/home/dev/work');
+    assert.equal(spawnedRemote.delivery, 'parent');
+    assert.equal(startedActivations[0].agentPreset, 'external-agent');
+    assert.equal(startedActivations[0].agentOptions.provider, 'codex');
+    // Regression (L3 SUB-02): cross-host remote child prompt explicitly states it already runs on the target host
+    assert.match(startedActivations[0].prompt[0].text, /already running directly on host "RemoteA" in "\/home\/dev\/work"/);
+    assert.match(startedActivations[0].prompt[0].text, /do not run ssh to "RemoteA"/i);
+    assert.match(startedActivations[0].prompt[0].text, /inspect remote repo$/);
+
+    // 7. sendSubagentMessage works with short slug `name` (not only UUID `childId`)
+    const msgRes = await registeredTools.get('dsh_send_subagent_message').def.execute(
+      { child_id: 'remote-coder', message: 'also run tests' },
+      { agent: nativeParent }
+    );
+    assert.equal(msgRes.ok, true);
+    assert.equal(msgRes.childId, spawnedRemote.childId);
+    assert.equal(sentMessages[0].childId, spawnedRemote.childId);
+
+    // 8. Local cwd override is forwarded to startActivation for target='dsh'
+    const spawnedLocalDsh = await spawnEntry.def.execute(
+      { target: 'dsh', host: 'local', cwd: overrideWs, prompt: 'summarize' },
+      { agent: remoteStdParent }
+    );
+    assert.equal(spawnedLocalDsh.ok, true);
+    assert.equal(startedActivations[1].agentPreset, 'standard');
+    assert.equal(startedActivations[1].cwd, fs.realpathSync(overrideWs));
+
+    // 9. waitSubagents honors AbortSignal & matches by child name
+    const waitAc = new AbortController();
+    const waitPromise = registeredTools.get('dsh_wait_subagent').def.execute(
+      { child_ids: ['remote-coder'], timeout_seconds: 30 },
+      { agent: nativeParent, signal: waitAc.signal }
+    );
+    setTimeout(() => waitAc.abort(new Error('cancelled by parent')), 25);
+    await assert.rejects(waitPromise, /cancelled by parent/i);
+    resolveChildTurn?.({ stopReason: 'completed', output: [{ type: 'text', text: 'all good' }] });
+
+    // 10. Invalid args fail loudly
+    await assert.rejects(
+      spawnEntry.def.execute({ target: 'unknown-engine', prompt: 'hi' }, { agent: nativeParent }),
+      /Invalid arguments/i
+    );
+
+    // 11. Dispose cleanly unregisters all 5 tools and the prompt section
+    for (const cleanup of effectCleanups.reverse()) await cleanup();
+    assert.equal(registeredTools.size, 0);
+    assert.equal(promptSections.size, 0);
+  });
+
+  await test('spawnBtwNode follows local native DSH parent model by default and routes @remoteHost to external engine', async () => {
+    const dataDir = path.join(tmpRoot, 'btw-native-default');
+    const localWs = path.join(tmpRoot, 'btw-native-ws');
+    fs.mkdirSync(localWs, { recursive: true });
+    const store = new BridgeStore({ dataDir });
+    store.upsertHost({ id: 'remote-b', name: 'RemoteB', type: 'ssh', sshTarget: 'remote-b' });
+    const remoteAnchor = store.getAnchorDir('remote-b', 'mnt-b');
+    fs.mkdirSync(remoteAnchor, { recursive: true });
+    store.addMountRecord({ id: 'mnt-b', hostId: 'remote-b', title: 'RemoteB · Repo', remotePath: '/home/dev/repo', localAnchor: remoteAnchor });
+
+    const activations = [];
+    const parentAgent = {
+      id: 'btw-std-parent',
+      session: { id: 'btw-std-parent', header: { id: 'btw-std-parent', cwd: localWs }, events: [] },
+      model: { current: () => ({ provider: 'deepseek-account', model: 'deepseek-chat', reasoningEffort: 'max' }) },
+    };
+    const ctx = {
+      agents: { get: (id) => (id === parentAgent.id ? parentAgent : undefined) },
+      get(key) {
+        if (key === 'subagents') {
+          return {
+            getProvider: (p) => (p === 'spawn' ? { name: 'spawn' } : undefined),
+            resolveMaxDepth: () => 1,
+            async startActivation(spec) {
+              activations.push(spec);
+              return { childId: spec.childId, name: 'btw-1', result: Promise.resolve({ stopReason: 'completed', output: [] }) };
+            },
+          };
+        }
+        if (key === 'llm') {
+          return {
+            listProviders: () => [{ id: 'deepseek-account' }],
+            listModels: async () => [{ provider: 'deepseek-account', id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+          };
+        }
+        if (key === 'agentPresets') {
+          return { list: async () => [{ id: 'standard' }, { id: 'external-agent' }] };
+        }
+        return undefined;
+      },
+    };
+    const mountManager = new MountManager({ store, hostRunner: {}, logger: { info() {}, warn() {}, error() {} } });
+    const codexStub = {
+      isEnabled: () => true,
+      getDefaultSelection: () => ({ provider: 'codex', model: 'gpt-6.2-sol', reasoningEffort: 'low' }),
+      resolveCodexModelSelection: (m, e) => ({ model: m, effort: e }),
+    };
+    const agStub = { isEnabled: () => false };
+    const bridge = new SubagentBridge({
+      ctx,
+      store,
+      mountManager,
+      authManager: { isAuthorizedForRun: () => true },
+      antigravity: agStub,
+      codex: codexStub,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    const localBtw = await bridge.spawnBtwNode(parentAgent.id, { question: 'explain this function' });
+    assert.equal(localBtw.target, 'dsh');
+    assert.equal(activations[0].agentPreset, 'standard');
+    assert.equal(activations[0].agentOptions.provider, 'deepseek-account');
+
+    const remoteBtw = await bridge.spawnBtwNode(parentAgent.id, { question: 'check remote logs', host: 'RemoteB' });
+    assert.equal(remoteBtw.target, 'codex');
+    assert.equal(remoteBtw.isRemote, true);
+    assert.equal(activations[1].agentPreset, 'external-agent');
+    assert.equal(activations[1].agentOptions.provider, 'codex');
   });
 
   console.log(`\nAll ${passed} smoke tests passed!`);

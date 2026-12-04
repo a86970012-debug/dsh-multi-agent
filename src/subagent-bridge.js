@@ -716,6 +716,152 @@ export class SubagentBridge {
     return Boolean(this.isEnabled() && svc && typeof svc.startActivation === 'function' && svc.getProvider?.('spawn'));
   }
 
+  _anyExternalEngineEnabled() {
+    return Boolean(this.codex?.isEnabled?.() || this.antigravity?.isEnabled?.());
+  }
+
+  _isAtMaxDelegationDepth(agent, sessionId) {
+    const svc = this._getSubagentsService();
+    const maxDepth = Math.max(1, Number(svc?.resolveMaxDepth?.() ?? 1));
+    const rawDepth = Number(agent?.session?.header?.delegationDepth ?? agent?.options?.subagentDepth ?? 0);
+    const effectiveDepth = Number.isFinite(rawDepth) && rawDepth > 0
+      ? rawDepth
+      : (this.isChildSession(agent, sessionId) ? 1 : 0);
+    return effectiveDepth >= maxDepth;
+  }
+
+  /**
+   * Build and register the 5 cross-engine/cross-host subagent tools on DSH's
+   * native `ctx.tools` registry so native presets (`standard`, `ptc`, `minimal`,
+   * `cordis`, and custom presets) have the exact same delegation capabilities as
+   * external MCP callers (`codex` / `antigravity`).
+   *
+   * Uses `when` step-time admission so:
+   *  - external providers (`codex`, `antigravity`) never receive duplicate schemas;
+   *  - toggling `subagents.enabled` or engine toggles takes effect immediately;
+   *  - `[BTW]` read-only branches and agents at/beyond `maxDepth` do not see them;
+   *  - `dsh_schedule` / `dsh_job` are intentionally omitted so native preset tool
+   *    budgets stay untouched.
+   */
+  registerNativeTools(toolsService) {
+    if (!toolsService || typeof toolsService.register !== 'function') {
+      return { definitions: new Map(), dispose: () => {} };
+    }
+    const nativeToolSpecs = selectMcpTools({ subagents: true, schedule: false, jobs: false });
+    const disposers = [];
+    const definitions = new Map();
+    const when = (context = {}) => {
+      if (this._disposed || !this.canSpawnNativeBtw() || !this._anyExternalEngineEnabled()) {
+        return false;
+      }
+      const agent = context.agent;
+      const provider = String(context.modelSelection?.provider || agent?.model?.current?.()?.provider || '').trim();
+      if (provider && this._getExternalProviders().has(provider)) {
+        return false;
+      }
+      const sid = String(agent?.id || agent?.session?.id || '').trim();
+      if (sid && this.isBtwChild(sid)) {
+        return false;
+      }
+      if (this._isAtMaxDelegationDepth(agent, sid)) {
+        return false;
+      }
+      return true;
+    };
+
+    const toLosslessJson = (value) => JSON.parse(JSON.stringify(value));
+    const isConcurrencySafeByName = (toolName) => toolName !== 'dsh_send_subagent_message';
+
+    for (const tool of nativeToolSpecs) {
+      const parameters = toLosslessJson(tool.inputSchema);
+      const definition = {
+        name: tool.name,
+        description: tool.description,
+        parameters,
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        isConcurrencySafe: () => isConcurrencySafeByName(tool.name),
+        execute: async (args, exec) => {
+          const signal = exec?.signal || null;
+          signal?.throwIfAborted?.();
+          const parent = exec?.agent || null;
+          const parentSessionId = String(parent?.id || parent?.session?.id || '').trim();
+          if (!parentSessionId) {
+            throw new Error(`${tool.name} requires a calling agent`);
+          }
+          const normalizedArgs = args === undefined || args === null ? {} : args;
+          if (!validateMcpToolArgs(tool, normalizedArgs)) {
+            throw new Error(`Invalid arguments for ${tool.name}`);
+          }
+          let result;
+          if (tool.name === 'dsh_list_targets') {
+            result = await this.listTargets(parentSessionId);
+          } else if (tool.name === 'dsh_spawn_subagent') {
+            result = await this.spawnSubagent(parentSessionId, normalizedArgs, { signal });
+          } else if (tool.name === 'dsh_wait_subagent') {
+            result = await this.waitSubagents(parentSessionId, normalizedArgs, { signal });
+          } else if (tool.name === 'dsh_send_subagent_message') {
+            result = await this.sendSubagentMessage(parentSessionId, normalizedArgs, { signal });
+          } else if (tool.name === 'dsh_list_subagents') {
+            result = this.listSubagents(parentSessionId);
+          } else {
+            throw new Error(`Unsupported bridge tool: ${tool.name}`);
+          }
+          signal?.throwIfAborted?.();
+          if (result && result.ok === false) {
+            const detail = result.error || result.diagnostic || `${tool.name} failed`;
+            const suffix = result.childId ? ` (childId=${result.childId})` : '';
+            throw new Error(`${detail}${suffix}`);
+          }
+          return toLosslessJson(result && typeof result === 'object' ? result : { ok: true, value: result ?? null });
+        },
+      };
+      try {
+        const unregister = toolsService.register(definition, { when });
+        definitions.set(tool.name, definition);
+        if (typeof unregister === 'function') disposers.push(unregister);
+      } catch (err) {
+        this.logger?.warn?.(`[dsh-agent-bridge] failed to register native tool ${tool.name}: ${err?.message || err}`);
+      }
+    }
+
+    return {
+      definitions,
+      dispose: () => {
+        for (const fn of disposers.splice(0).reverse()) {
+          try { fn(); } catch {}
+        }
+        definitions.clear();
+      },
+    };
+  }
+
+  getNativeToolPromptGuidance() {
+    return (
+      'Use `dsh_list_targets` and `dsh_spawn_subagent` to delegate tasks to external agent engines '
+      + '(`codex`, `antigravity`), local DSH models (`dsh`), or configured SSH remote hosts '
+      + '(`host`, `workspace`, or `cwd`). A child with `host`/`workspace` already executes directly '
+      + 'inside that host and cwd, so write local commands/paths without telling it to `ssh` there. '
+      + 'Children start asynchronously (`wait=false`) and DSH automatically wakes this conversation '
+      + 'when each finishes — do not poll; inspect or follow up with `dsh_list_subagents` / '
+      + '`dsh_send_subagent_message` (or native `list_agents` / `send_message`).'
+    );
+  }
+
+  _findOwnedActivation(parentSessionId, idOrName) {
+    const pid = String(parentSessionId || '').trim();
+    const key = String(idOrName || '').trim();
+    if (!pid || !key) return null;
+    const direct = this.activations.get(key);
+    if (direct && direct.parentSessionId === pid) return direct;
+    for (const rec of this.activations.values()) {
+      if (rec.parentSessionId === pid && rec.name === key) return rec;
+    }
+    return null;
+  }
+
   isManagedChild(sessionId) {
     return Boolean(sessionId && this.managedChildIds.has(String(sessionId)));
   }
@@ -1438,7 +1584,10 @@ export class SubagentBridge {
       } catch {}
     }
     const standard = list.filter((p) => p?.id && p.id !== extId);
-    const defaultStandard = standard.find((p) => p.id === 'default') || standard[0] || null;
+    const defaultStandard = standard.find((p) => p.id === 'standard')
+      || standard.find((p) => p.id === 'default')
+      || standard[0]
+      || null;
     return { extId, all: list, standard, defaultStandard };
   }
 
@@ -1905,8 +2054,9 @@ export class SubagentBridge {
     };
   }
 
-  async spawnSubagent(parentSessionId, args = {}) {
+  async spawnSubagent(parentSessionId, args = {}, { signal = null } = {}) {
     const requestStartedAt = Date.now();
+    signal?.throwIfAborted?.();
     if (!this.isEnabled()) {
       throw new Error('跨引擎子对话桥接已在「设置 → 外部 Agent」中关闭。');
     }
@@ -1973,6 +2123,22 @@ export class SubagentBridge {
     const shouldWait = args.wait === true;
     const delivery = shouldWait ? 'caller' : 'parent';
     const maxDepth = Math.max(1, Number(subagentsSvc.resolveMaxDepth?.() ?? 1));
+    const localCwdOverride = route.isOverride && !route.isRemote && route.cwd ? route.cwd : '';
+    const childPromptText = route.isCrossHost && route.isRemote
+      ? `[Execution context: your shell and file tools are already running directly on host "${route.label || route.hostId}" in "${route.cwd || '/'}". Run commands and access files directly there; do not run ssh to "${route.label || route.hostId}".]\n\n${prompt}`
+      : prompt;
+    const onStartAbort = () => {
+      try { ac.abort(signal?.reason); } catch {}
+    };
+    if (signal) {
+      if (signal.aborted) {
+        this.managedChildIds.delete(childId);
+        this.childLabels.delete(childId);
+        this.sessionRouteOverrides.delete(childId);
+        signal.throwIfAborted();
+      }
+      signal.addEventListener('abort', onStartAbort, { once: true });
+    }
     let activation;
     try {
       activation = await subagentsSvc.startActivation({
@@ -1980,7 +2146,8 @@ export class SubagentBridge {
         childId,
         label,
         ...(cleanName ? { name: cleanName } : {}),
-        prompt: [{ type: 'text', text: prompt }],
+        ...(localCwdOverride ? { cwd: localCwdOverride } : {}),
+        prompt: [{ type: 'text', text: childPromptText }],
         parent,
         ...(agentPreset ? { agentPreset } : {}),
         agentOptions,
@@ -1993,6 +2160,8 @@ export class SubagentBridge {
       this.childLabels.delete(childId);
       this.sessionRouteOverrides.delete(childId);
       throw err;
+    } finally {
+      if (signal) signal.removeEventListener('abort', onStartAbort);
     }
 
     const actualChildId = activation.childId || childId;
@@ -2095,16 +2264,35 @@ export class SubagentBridge {
     const remainingMs = Math.max(0, requestStartedAt + timeoutMs - Date.now());
 
     let waitTimer = null;
+    let onWaitAbort = null;
+    const racers = [
+      record.settledPromise.then((r) => ({ timedOut: false, aborted: false, rec: r })),
+      new Promise((resolve) => {
+        waitTimer = setTimeout(() => resolve({ timedOut: true, aborted: false, rec: record }), remainingMs);
+        waitTimer.unref?.();
+      }),
+    ];
+    if (signal) {
+      racers.push(new Promise((resolve) => {
+        if (signal.aborted) {
+          resolve({ timedOut: false, aborted: true, rec: record });
+          return;
+        }
+        onWaitAbort = () => resolve({ timedOut: false, aborted: true, rec: record });
+        signal.addEventListener('abort', onWaitAbort, { once: true });
+      }));
+    }
     const settled = remainingMs <= 0
-      ? { timedOut: true, rec: record }
-      : await Promise.race([
-          record.settledPromise.then((r) => ({ timedOut: false, rec: r })),
-          new Promise((resolve) => {
-            waitTimer = setTimeout(() => resolve({ timedOut: true, rec: record }), remainingMs);
-            waitTimer.unref?.();
-          }),
-        ]);
+      ? { timedOut: true, aborted: Boolean(signal?.aborted), rec: record }
+      : await Promise.race(racers);
     if (waitTimer) clearTimeout(waitTimer);
+    if (signal && onWaitAbort) signal.removeEventListener('abort', onWaitAbort);
+
+    if (settled.aborted) {
+      if (record.status === 'running') this._armTimeoutWakeup(record);
+      signal?.throwIfAborted?.();
+      throw new Error('Aborted');
+    }
 
     if (settled.timedOut) {
       this._armTimeoutWakeup(record);
@@ -2192,7 +2380,8 @@ export class SubagentBridge {
     });
   }
 
-  async waitSubagents(parentSessionId, args = {}) {
+  async waitSubagents(parentSessionId, args = {}, { signal = null } = {}) {
+    signal?.throwIfAborted?.();
     const ids = Array.isArray(args.child_ids)
       ? args.child_ids.map((x) => String(x || '').trim()).filter(Boolean)
       : (typeof args.child_id === 'string' && args.child_id.trim() ? [args.child_id.trim()] : []);
@@ -2212,8 +2401,8 @@ export class SubagentBridge {
       : DEFAULT_WAIT_TIMEOUT_MS;
 
     const entries = ids.map((cid) => {
-      const rec = this.activations.get(cid);
-      return rec && rec.parentSessionId === pid ? { cid, rec } : { cid, rec: null };
+      const rec = this._findOwnedActivation(pid, cid);
+      return rec ? { cid, rec } : { cid, rec: null };
     });
 
     // Wait concurrently across all still-running children under one shared deadline
@@ -2227,14 +2416,38 @@ export class SubagentBridge {
     try {
       if (runningRecords.length > 0 && timeoutMs > 0) {
         let timer = null;
-        await Promise.race([
+        let onAbort = null;
+        const racers = [
           Promise.allSettled(runningRecords.map((rec) => rec.settledPromise)),
           new Promise((resolve) => {
             timer = setTimeout(resolve, timeoutMs);
             timer.unref?.();
           }),
-        ]);
-        if (timer) clearTimeout(timer);
+        ];
+        if (signal) {
+          racers.push(new Promise((resolve) => {
+            if (signal.aborted) {
+              resolve();
+              return;
+            }
+            onAbort = () => resolve();
+            signal.addEventListener('abort', onAbort, { once: true });
+          }));
+        }
+        try {
+          await Promise.race(racers);
+        } finally {
+          if (timer) clearTimeout(timer);
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+        }
+        if (signal?.aborted) {
+          for (const rec of runningRecords) {
+            if (rec.status === 'running' && rec.delivery !== 'parent') {
+              this._armTimeoutWakeup(rec);
+            }
+          }
+          signal.throwIfAborted();
+        }
       }
       for (const { rec } of entries) {
         if (rec && rec.status !== 'running') {
@@ -2293,7 +2506,8 @@ export class SubagentBridge {
     };
   }
 
-  async sendSubagentMessage(parentSessionId, args = {}) {
+  async sendSubagentMessage(parentSessionId, args = {}, { signal = null } = {}) {
+    signal?.throwIfAborted?.();
     const parent = parentSessionId ? this.ctx?.agents?.get?.(parentSessionId) : null;
     if (!parent) {
       throw new Error(`未找到活跃的父会话：${parentSessionId || '(空)'}`);
@@ -2305,46 +2519,79 @@ export class SubagentBridge {
     if (!subagentsSvc || typeof subagentsSvc.sendMessage !== 'function') {
       throw new Error('当前 DSH 实例不支持向子对话发送消息。');
     }
-    const childId = String(args.child_id || '').trim();
+    const rawTargetId = String(args.child_id || '').trim();
     const message = String(args.message || '').trim();
-    if (!childId || !message) {
+    if (!rawTargetId || !message) {
       throw new Error('缺少 child_id 或 message 参数');
     }
-    const rec = this.activations.get(childId);
-    if (rec) {
-      if (rec.parentSessionId !== String(parentSessionId)) {
-        throw new Error('目标子对话不属于当前父会话');
-      }
-    } else {
-      const childAgent = this.ctx?.agents?.get?.(childId);
-      const childParent = String(childAgent?.session?.header?.parentSession || '');
-      if (!childParent || childParent !== String(parentSessionId)) {
-        throw new Error('未找到属于当前父会话的目标子对话');
-      }
-    }
-
-    const isBtw = this.isBtwChild(childId);
-    if (rec && !isBtw && rec.status === 'running' && rec.delivery !== 'parent') {
-      this._armTimeoutWakeup(rec);
-    }
-
     const ac = new AbortController();
-    const messageId = await subagentsSvc.sendMessage(
-      parent,
-      childId,
-      [{ type: 'text', text: message }],
-      { signal: ac.signal }
-    );
-    const autoNotify = !isBtw;
-    return {
-      ok: true,
-      childId,
-      messageId: messageId || null,
-      autoNotify,
-      message: autoNotify
-        ? 'Follow-up message delivered to the child conversation in the background. DSH will automatically notify this conversation when the child finishes; do not poll with dsh_wait_subagent.'
-        : 'Follow-up message delivered to the side-question (/btw) child conversation; its result is not auto-delivered to the main conversation.',
+    const onAbort = () => {
+      try { ac.abort(signal?.reason); } catch {}
     };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      let childId = rawTargetId;
+      let rec = this.activations.get(childId);
+      if (rec) {
+        if (rec.parentSessionId !== String(parentSessionId)) {
+          throw new Error('目标子对话不属于当前父会话');
+        }
+      } else {
+        rec = this._findOwnedActivation(parentSessionId, rawTargetId);
+        if (rec) {
+          childId = rec.childId;
+        } else {
+          if (typeof subagentsSvc.resolveName === 'function') {
+            try {
+              const resolved = await subagentsSvc.resolveName(parent, rawTargetId, ac.signal);
+              if (resolved) {
+                childId = String(resolved);
+                rec = this.activations.get(childId) || null;
+                if (rec && rec.parentSessionId !== String(parentSessionId)) {
+                  throw new Error('目标子对话不属于当前父会话');
+                }
+              }
+            } catch (resolveErr) {
+              if (signal?.aborted) throw resolveErr;
+              if (resolveErr?.message === '目标子对话不属于当前父会话') throw resolveErr;
+            }
+          }
+          if (!rec) {
+            const childAgent = this.ctx?.agents?.get?.(childId);
+            const childParent = String(childAgent?.session?.header?.parentSession || '');
+            if (!childParent || childParent !== String(parentSessionId)) {
+              throw new Error('未找到属于当前父会话的目标子对话');
+            }
+          }
+        }
+      }
+
+      const isBtw = this.isBtwChild(childId);
+      if (rec && !isBtw && rec.status === 'running' && rec.delivery !== 'parent') {
+        this._armTimeoutWakeup(rec);
+      }
+
+      const messageId = await subagentsSvc.sendMessage(
+        parent,
+        childId,
+        [{ type: 'text', text: message }],
+        { signal: ac.signal }
+      );
+      const autoNotify = !isBtw;
+      return {
+        ok: true,
+        childId,
+        ...(rec?.name ? { name: rec.name } : {}),
+        messageId: messageId || null,
+        autoNotify,
+        message: autoNotify
+          ? 'Follow-up message delivered to the child conversation in the background. DSH will automatically notify this conversation when the child finishes; do not poll with dsh_wait_subagent.'
+          : 'Follow-up message delivered to the side-question (/btw) child conversation; its result is not auto-delivered to the main conversation.',
+      };
+    } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
   }
 
   listSubagents(parentSessionId) {
@@ -2428,7 +2675,7 @@ export class SubagentBridge {
     let resolvedEffort = String(reasoningEffort || '').trim();
 
     if (!resolvedTarget) {
-      if (savedBtw?.provider === 'codex' || savedBtw?.provider === 'antigravity') {
+      if (savedBtw?.provider === 'codex' || savedBtw?.provider === 'antigravity' || savedBtw?.provider === 'dsh') {
         resolvedTarget = savedBtw.provider;
         if (!resolvedModel && savedBtw.model) resolvedModel = savedBtw.model;
         if (!resolvedEffort && savedBtw.effort) resolvedEffort = savedBtw.effort;
@@ -2445,17 +2692,26 @@ export class SubagentBridge {
           resolvedEffort = curModel.reasoningEffort;
         }
       } else {
-        const parentLink = this.store?.getLink?.(String(parent.id || parentSessionId));
-        if (parentLink?.engine === 'codex' && this.codex?.isEnabled?.()) {
-          resolvedTarget = 'codex';
-        } else if (parentLink?.engine === 'antigravity' && this.antigravity?.isEnabled?.()) {
-          resolvedTarget = 'antigravity';
-        } else if (this.antigravity?.isEnabled?.() && this.authManager?.isAuthorizedForRun?.(route.host, 'antigravity')) {
-          resolvedTarget = 'antigravity';
-        } else if (this.codex?.isEnabled?.() && this.authManager?.isAuthorizedForRun?.(route.host, 'codex')) {
-          resolvedTarget = 'codex';
-        } else {
+        const nativeCur = curModel?.provider && !this._getExternalProviders().has(curModel.provider) && !route.isRemote
+          ? await this._listNativeDshModels()
+          : [];
+        if (nativeCur.length > 0) {
           resolvedTarget = 'dsh';
+          if (!resolvedModel && curModel.model) resolvedModel = curModel.model;
+          if (!resolvedEffort && curModel.reasoningEffort) resolvedEffort = curModel.reasoningEffort;
+        } else {
+          const parentLink = this.store?.getLink?.(String(parent.id || parentSessionId));
+          if (parentLink?.engine === 'codex' && this.codex?.isEnabled?.()) {
+            resolvedTarget = 'codex';
+          } else if (parentLink?.engine === 'antigravity' && this.antigravity?.isEnabled?.()) {
+            resolvedTarget = 'antigravity';
+          } else if (this.antigravity?.isEnabled?.() && this.authManager?.isAuthorizedForRun?.(route.host, 'antigravity')) {
+            resolvedTarget = 'antigravity';
+          } else if (this.codex?.isEnabled?.() && this.authManager?.isAuthorizedForRun?.(route.host, 'codex')) {
+            resolvedTarget = 'codex';
+          } else {
+            resolvedTarget = 'dsh';
+          }
         }
       }
     }
@@ -2527,12 +2783,14 @@ export class SubagentBridge {
     }
     this.installParentBtwSettlementGuard(parent);
 
+    const localBtwCwdOverride = route.isOverride && !route.isRemote && route.cwd ? route.cwd : '';
     let activation;
     try {
       activation = await subagentsSvc.startActivation({
         provider: 'spawn',
         childId,
         label,
+        ...(localBtwCwdOverride ? { cwd: localBtwCwdOverride } : {}),
         prompt: [{ type: 'text', text: cleanQuestion }],
         parent,
         ...(agentPreset ? { agentPreset } : {}),
