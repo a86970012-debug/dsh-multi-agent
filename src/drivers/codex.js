@@ -7,18 +7,35 @@ import {
   readSessionPermissions,
 } from '../permission-bridge.js';
 import { CodexAppServerClient, DEFAULT_CODEX_MODELS } from './codex-client.js';
+import { ENGINE_CAPABILITIES } from './capabilities.js';
 import {
+  AsyncQueue,
+  buildAgentTranscriptSnapshot,
+  btwParentAgent,
+  createContextWindowReporter,
+  disposeAllDriverHosts,
+  disposeDriverHost,
+  ensureDriverIdleSweeper,
   extractCommittedUserTurnHashes,
-  extractPriorUserTurnHashes,
-  isConversationRewound,
   extractLatestUserPrompt,
   extractPriorMessagesTranscript,
+  extractPriorUserTurnHashes,
   extractPurposeTitle,
+  filterVisibleCatalog,
+  flushPendingHostDispose,
+  getDriverRuntimeStatus,
+  hasActiveTurnsForHost,
+  isConversationRewound,
+  pickDefaultModelSelection,
+  readDriverLifecycleConfig,
+  recordLearnedContextWindow,
+  resolveDriverRoute,
+  startHostClient,
+  sweepIdleDriverHosts,
   toNonNegInt,
+  touchDriverActivity,
   uncachedPromptTokens,
-  createContextWindowReporter,
-} from './antigravity.js';
-import { startHostClient } from '../subagent-bridge.js';
+} from './driver-runtime.js';
 import { prepareMainChatAttachments } from '../attachments-bridge.js';
 import {
   askBridgeApproval,
@@ -45,33 +62,6 @@ const EFFORT_LABELS = {
   max: 'Max',
   ultra: 'Ultra',
 };
-
-class AsyncQueue {
-  constructor() {
-    this.items = [];
-    this.waiters = [];
-    this.ended = false;
-  }
-  push(item) {
-    if (this.ended) return;
-    if (this.waiters.length > 0) this.waiters.shift()({ value: item, done: false });
-    else this.items.push(item);
-  }
-  close() {
-    if (this.ended) return;
-    this.ended = true;
-    while (this.waiters.length > 0) this.waiters.shift()({ value: undefined, done: true });
-  }
-  [Symbol.asyncIterator]() {
-    return {
-      next: () => {
-        if (this.items.length > 0) return Promise.resolve({ value: this.items.shift(), done: false });
-        if (this.ended) return Promise.resolve({ value: undefined, done: true });
-        return new Promise((resolve) => this.waiters.push(resolve));
-      },
-    };
-  }
-}
 
 export function inferCodexContextWindow(modelId, explicitWindow = null) {
   const window = toNonNegInt(explicitWindow);
@@ -194,6 +184,7 @@ export class CodexDriver {
     this.providerId = CODEX_PROVIDER_ID;
     this.displayName = CODEX_PROVIDER_NAME;
     this.implemented = true;
+    this.capabilities = ENGINE_CAPABILITIES.codex;
 
     this.ctx = ctx;
     this.store = store;
@@ -209,7 +200,7 @@ export class CodexDriver {
     this.threadStates = new WeakMap(); // app-server client -> threadId -> usage and model state
     this.activeTurns = new Map(); // threadId -> { dshSessionId, hostId, hostLabel, signal, closeOpenBlocks }
     this.pendingDisposeHosts = new Set(); // hostIds waiting to recycle once active turns drain
-    this.btwSideThreads = new Set(); // active /btw Codex threadIds (strictly deny approvals)
+    this.btwSideThreads = new Set(); // active /btw Codex threadIds (their approval cards are asked in the origin conversation)
     this.localPlanSessions = new Set(); // fallback plan mode for presets without host planMode service
     this.threadLastActiveAt = new Map(); // `${hostId}:${threadId}` -> ms
     this.hostLastActiveAt = new Map(); // hostId -> ms
@@ -226,36 +217,15 @@ export class CodexDriver {
   }
 
   _touchActivity(hostId, threadId = '') {
-    const now = Date.now();
-    if (hostId) this.hostLastActiveAt.set(hostId, now);
-    if (hostId && threadId) this.threadLastActiveAt.set(`${hostId}:${threadId}`, now);
+    touchDriverActivity(this, hostId, threadId, this.threadLastActiveAt);
   }
 
   _ensureIdleSweeper() {
-    if (this._idleTimer) return;
-    this._idleTimer = setInterval(() => {
-      void this.sweepIdle().catch(() => {});
-    }, 2 * 60 * 1000);
-    this._idleTimer.unref?.();
+    ensureDriverIdleSweeper(this);
   }
 
   getRuntimeStatus() {
-    const activeClients = [];
-    for (const [hostId, client] of this.clients.entries()) {
-      if (!client?.isAlive?.()) continue;
-      let activeTurns = 0;
-      for (const t of this.activeTurns.values()) {
-        if (t?.hostId === hostId) activeTurns++;
-      }
-      activeClients.push({
-        engine: 'codex',
-        hostId,
-        activeTurns,
-        loadedSessions: [...this.loadedInProc].filter((k) => k.startsWith(`${hostId}:`)).length,
-        lastActiveAt: this.hostLastActiveAt.get(hostId) || null,
-      });
-    }
-    return { activeClients };
+    return getDriverRuntimeStatus(this, 'codex');
   }
 
   async sweepIdle({ now = Date.now(), force = false } = {}) {
@@ -264,31 +234,15 @@ export class CodexDriver {
     }
     this._sweeping = true;
     try {
-      const lc = typeof this.store?.getLifecycleConfig === 'function'
-        ? this.store.getLifecycleConfig()
-        : { idleSessionTtlMinutes: 30, idleBtwTtlMinutes: 15, idleHostTtlMinutes: 35 };
+      const lc = readDriverLifecycleConfig(this.store);
       const hostTtlMs = Number(lc.idleHostTtlMinutes || 0) * 60 * 1000;
 
       const closedBtw = 0;
       const evictedSessions = 0;
-      const disposedHosts = [];
-
       // Reclaim completely idle per-host Codex app-server processes
       // (Codex app-server has no per-thread unload RPC, so real memory reclamation
       //  happens by disposing idle host app-server processes rather than evicting `loadedInProc`.)
-      if (force || hostTtlMs > 0) {
-        for (const [hostId, client] of [...this.clients.entries()]) {
-          const hasActiveTurn = [...this.activeTurns.values()].some((t) => t?.hostId === hostId);
-          if (hasActiveTurn) continue;
-          const lastHostTs = this.hostLastActiveAt.get(hostId) || 0;
-          if (force || (lastHostTs > 0 && now - lastHostTs >= hostTtlMs)) {
-            if (client?.isAlive?.() || force) {
-              await this.disposeHost(hostId);
-              disposedHosts.push(hostId);
-            }
-          }
-        }
-      }
+      const disposedHosts = await sweepIdleDriverHosts(this, { now, force, hostTtlMs });
 
       return { closedBtw, evictedSessions, disposedHosts };
     } finally {
@@ -301,20 +255,13 @@ export class CodexDriver {
   }
 
   getDefaultSelection() {
-    const cfg = this.store.getEngineConfig('codex');
-    const visible = this.getVisibleCatalog();
-    const configured = cfg.defaultModel || 'gpt-6.2-sol';
-    const hiddenSet = new Set(Array.isArray(cfg.hiddenModels) ? cfg.hiddenModels : []);
-    const picked = hiddenSet.has(configured) && visible.length > 0 ? visible[0] : visible.find((g) => g.id === configured);
-    const model = picked?.id || configured;
-    const effort = picked
-      ? (picked.efforts?.some((e) => e.id === cfg.defaultEffort) ? cfg.defaultEffort : (picked.defaultEffort || ''))
-      : (cfg.defaultEffort || 'low');
-    return {
-      provider: this.providerId,
-      model,
-      reasoningEffort: effort,
-    };
+    return pickDefaultModelSelection({
+      providerId: this.providerId,
+      visibleCatalog: this.getVisibleCatalog(),
+      engineConfig: this.store.getEngineConfig('codex'),
+      fallbackModel: 'gpt-6.2-sol',
+      fallbackEffort: 'low',
+    });
   }
 
   providerInfo() {
@@ -326,11 +273,7 @@ export class CodexDriver {
   }
 
   getVisibleCatalog() {
-    const all = this.getGroupedCatalog();
-    const hidden = new Set(this.store.getEngineConfig('codex')?.hiddenModels || []);
-    if (hidden.size === 0) return all;
-    const visible = all.filter((g) => !hidden.has(g.id));
-    return visible.length > 0 ? visible : all;
+    return filterVisibleCatalog(this.getGroupedCatalog(), this.store.getEngineConfig('codex')?.hiddenModels);
   }
 
   resolveCodexModelSelection(model, reasoningEffort) {
@@ -357,12 +300,7 @@ export class CodexDriver {
   }
 
   _recordLearnedContextWindow(modelId, size) {
-    const window = toNonNegInt(size);
-    if (!modelId || window === 0 || this.learnedContextWindows.get(modelId) === window) return;
-    this.learnedContextWindows.set(modelId, window);
-    try {
-      this.ctx?.emit?.('llm/models-updated', this.providerId);
-    } catch {}
+    recordLearnedContextWindow(this, modelId, size);
   }
 
   resolveContextWindow(model) {
@@ -495,18 +433,18 @@ export class CodexDriver {
 
   async _handleServerRequest(hostLabel, method, params) {
     const threadId = params?.threadId || null;
-
-    // 1. Strict silent denial for ephemeral `/btw` side threads
-    if (threadId && this.btwSideThreads.has(threadId)) {
-      if (method === 'item/tool/requestUserInput') return { answers: {} };
-      return { decision: 'decline' };
-    }
-
     const active = threadId ? this.activeTurns.get(threadId) : null;
     const agent = active?.dshSessionId ? this.ctx?.agents?.get?.(active.dshSessionId) : undefined;
+    // A `/btw` side thread has the permissions of the conversation it was opened from, and asks there:
+    // DSH only lets an ordinary session raise a card.
+    const fromBtw = Boolean(threadId && this.btwSideThreads.has(threadId));
+    const asker = fromBtw ? btwParentAgent(this, active?.dshSessionId, 'codex', agent) : agent;
+    const originNote = fromBtw
+      ? { en: '(Requested from a /btw side thread)', zh: '（来自 /btw 旁路快问）' }
+      : null;
     const userQuestions = typeof this.ctx?.get === 'function' ? this.ctx.get('userQuestions') : this.ctx?.userQuestions;
 
-    // 2. Command execution approval
+    // 1. Command execution approval
     if (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval') {
       if (!agent) return { decision: 'decline' };
       const livePerm = this._readEffectivePermissions(agent);
@@ -516,7 +454,7 @@ export class CodexDriver {
         // Use per-action `accept` (not `acceptForSession`) so later DSH permission downgrades take effect immediately
         return { decision: 'accept' };
       }
-      if (!userQuestions || agent.session?.header?.origin === 'subagent' || isFailClosedNoPrompt(livePerm)) {
+      if (!userQuestions || !asker || asker.session?.header?.origin === 'subagent' || isFailClosedNoPrompt(livePerm)) {
         this.logger?.info?.(`[dsh-agent-bridge] Fail-closed Codex command approval (${active?.dshSessionId || threadId})`);
         return { decision: 'decline' };
       }
@@ -531,9 +469,15 @@ export class CodexDriver {
         detailLinesEn.push(`Reason: ${params.reason}`);
         detailLinesZh.push(`说明：${params.reason}`);
       }
+      if (originNote) {
+        detailLinesEn.push(originNote.en);
+        detailLinesZh.push(originNote.zh);
+      }
       if (isReadOnlyMode) {
-        detailLinesEn.push('(Read-only sandbox active — file writes are blocked)');
-        detailLinesZh.push('（当前处于只读沙箱，禁止写入文件）');
+        // The Codex sandbox does not enforce read-only on every platform, so a side thread's card asks the
+        // user to check the command instead of promising that the sandbox will.
+        detailLinesEn.push(fromBtw ? '(The side thread is in read-only mode: approve read commands only)' : '(Read-only sandbox active — file writes are blocked)');
+        detailLinesZh.push(fromBtw ? '（旁问当前为只读模式，只放行你确认过不改动文件的命令）' : '（当前处于只读沙箱，禁止写入文件）');
       } else if (isPlanMode) {
         detailLinesEn.push('(Plan mode active)');
         detailLinesZh.push('（当前处于计划模式）');
@@ -552,10 +496,10 @@ export class CodexDriver {
 
       const res = await askBridgeApproval({
         userQuestions,
-        agent,
+        agent: asker,
         signal: active?.signal,
-        sessionId: active?.dshSessionId,
-        beforeAsk: active?.closeOpenBlocks,
+        sessionId: asker.id,
+        beforeAsk: fromBtw ? undefined : active?.closeOpenBlocks,
         question: approvalItem,
         logger: this.logger,
       });
@@ -565,7 +509,7 @@ export class CodexDriver {
       return { decision: 'decline' };
     }
 
-    // 3. File change / patch approval
+    // 2. File change / patch approval
     if (method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval') {
       if (!agent) return { decision: 'decline' };
       const livePerm = this._readEffectivePermissions(agent);
@@ -575,12 +519,16 @@ export class CodexDriver {
       if (isFullAccessPermission(livePerm) && isAutoApprovePermission(livePerm)) {
         return { decision: 'accept' };
       }
-      if (!userQuestions || agent.session?.header?.origin === 'subagent' || isFailClosedNoPrompt(livePerm)) {
+      if (!userQuestions || !asker || asker.session?.header?.origin === 'subagent' || isFailClosedNoPrompt(livePerm)) {
         this.logger?.info?.(`[dsh-agent-bridge] Fail-closed Codex fileChange approval (${active?.dshSessionId || threadId})`);
         return { decision: 'decline' };
       }
       const detailLinesEn = [];
       const detailLinesZh = [];
+      if (originNote) {
+        detailLinesEn.push(originNote.en);
+        detailLinesZh.push(originNote.zh);
+      }
       if (params?.grantRoot) {
         detailLinesEn.push(`Target root: ${params.grantRoot}`);
         detailLinesZh.push(`目标根目录：${params.grantRoot}`);
@@ -603,10 +551,10 @@ export class CodexDriver {
 
       const res = await askBridgeApproval({
         userQuestions,
-        agent,
+        agent: asker,
         signal: active?.signal,
-        sessionId: active?.dshSessionId,
-        beforeAsk: active?.closeOpenBlocks,
+        sessionId: asker.id,
+        beforeAsk: fromBtw ? undefined : active?.closeOpenBlocks,
         question: approvalItem,
         logger: this.logger,
       });
@@ -616,12 +564,13 @@ export class CodexDriver {
       return { decision: 'decline' };
     }
 
-    // 4. Structured user input questions (reuses DSH native ctx.userQuestions.ask)
+    // 3. Structured user input questions (reuses DSH native ctx.userQuestions.ask)
     if (method === 'item/tool/requestUserInput') {
       if (
         !agent ||
         !userQuestions ||
-        agent.session?.header?.origin === 'subagent' ||
+        !asker ||
+        asker.session?.header?.origin === 'subagent' ||
         !Array.isArray(params?.questions)
       ) {
         return { answers: {} };
@@ -659,10 +608,10 @@ export class CodexDriver {
       if (mapped.length === 0) return { answers: {} };
       const askRes = await askBridgeUserInput({
         userQuestions,
-        agent,
+        agent: asker,
         signal: active?.signal,
-        sessionId: active?.dshSessionId,
-        beforeAsk: active?.closeOpenBlocks,
+        sessionId: asker.id,
+        beforeAsk: fromBtw ? undefined : active?.closeOpenBlocks,
         questions: mapped,
         logger: this.logger,
       });
@@ -683,10 +632,7 @@ export class CodexDriver {
   }
 
   _resolveRoute(dshSessionId, rawCwd) {
-    if (this.subagentBridge?.resolveRouteForSession) {
-      return this.subagentBridge.resolveRouteForSession(dshSessionId, rawCwd);
-    }
-    return this.mountManager.resolveRouteForCwd(rawCwd);
+    return resolveDriverRoute(this, dshSessionId, rawCwd);
   }
 
   async _ensureCodexThread(route, dshSessionId, requestedModel, requestedEffort, policy, agent = null, { allowRecreate = true, messages } = {}) {
@@ -717,10 +663,6 @@ export class CodexDriver {
         })
       : null) ?? { mcp_servers: {} };
 
-    const effectivePolicy = isBtwNode
-      ? { sandbox: 'read-only', approvalPolicy: 'on-request' }
-      : policy;
-
     const sel = this.resolveCodexModelSelection(requestedModel, requestedEffort);
     let threadStates = this.threadStates.get(client);
     if (!threadStates) {
@@ -750,8 +692,8 @@ export class CodexDriver {
             threadId: existing.threadId,
             cwd: existing.cwd || route.cwd,
             model: sel.model,
-            sandbox: effectivePolicy.sandbox,
-            approvalPolicy: effectivePolicy.approvalPolicy,
+            sandbox: policy.sandbox,
+            approvalPolicy: policy.approvalPolicy,
             config: mcpConfig,
           });
           rememberThread(existing.threadId, resumed, true);
@@ -775,15 +717,15 @@ export class CodexDriver {
           switchedFromOtherEngine ||
           existing.model !== sel.model ||
           existing.effort !== sel.effort ||
-          existing.sandbox !== effectivePolicy.sandbox ||
-          existing.approvalPolicy !== effectivePolicy.approvalPolicy
+          existing.sandbox !== policy.sandbox ||
+          existing.approvalPolicy !== policy.approvalPolicy
         ) {
           this.store.setLink(dshSessionId, {
             ...existing,
             model: sel.model,
             effort: sel.effort,
-            sandbox: effectivePolicy.sandbox,
-            approvalPolicy: effectivePolicy.approvalPolicy,
+            sandbox: policy.sandbox,
+            approvalPolicy: policy.approvalPolicy,
           });
         }
         return {
@@ -803,7 +745,8 @@ export class CodexDriver {
     const preserveRouteOverride = Boolean(route.isOverride || existing?.routeOverride || activeLink?.routeOverride);
     const preservedMountId = route.mount?.id || existing?.mountId || activeLink?.mountId || null;
 
-    // 1. Native `[BTW]` child node: try native `thread/fork` from same-host Codex parent, else fresh read-only thread
+    // 1. `[BTW]` child node: try native `thread/fork` from same-host Codex parent, else a fresh thread.
+    //    Both run with the session's own policy, which the `agent/created` hook took from the origin conversation.
     if (isBtwNode) {
       const parentId = btwMeta?.parentSessionId || existing?.parentSessionId || agent?.session?.header?.parentSession || '';
       const parentLink = parentId ? this.store.getLink(parentId) : null;
@@ -825,15 +768,15 @@ export class CodexDriver {
             threadId: parentLink.threadId,
             cwd: route.cwd,
             model: sel.model,
-            sandbox: 'read-only',
-            approvalPolicy: 'on-request',
+            sandbox: policy.sandbox,
+            approvalPolicy: policy.approvalPolicy,
             config: { mcp_servers: {} },
             ephemeral: false,
           });
           threadId = threadResult?.thread?.id || null;
           if (threadId) forkedFromParentThread = true;
         } catch (err) {
-          this.logger?.warn?.(`[dsh-agent-bridge] codex BTW node thread/fork fallback to fresh read-only thread: ${err?.message || err}`);
+          this.logger?.warn?.(`[dsh-agent-bridge] codex BTW node thread/fork fallback to fresh thread: ${err?.message || err}`);
         }
       }
 
@@ -841,8 +784,8 @@ export class CodexDriver {
         threadResult = await client.startThread({
           cwd: route.cwd,
           model: sel.model,
-          sandbox: 'read-only',
-          approvalPolicy: 'on-request',
+          sandbox: policy.sandbox,
+          approvalPolicy: policy.approvalPolicy,
           config: { mcp_servers: {} },
           ephemeral: false,
         });
@@ -860,8 +803,8 @@ export class CodexDriver {
         ...(preserveRouteOverride ? { routeOverride: true, mountId: preservedMountId } : {}),
         model: sel.model,
         effort: sel.effort,
-        sandbox: 'read-only',
-        approvalPolicy: 'on-request',
+        sandbox: policy.sandbox,
+        approvalPolicy: policy.approvalPolicy,
         role: 'btw',
         parentSessionId: parentId,
         btwLabel: btwMeta?.label || existing?.btwLabel || '[BTW]',
@@ -906,8 +849,8 @@ export class CodexDriver {
             threadId: sourceLink.threadId,
             cwd: route.cwd,
             model: sel.model,
-            sandbox: effectivePolicy.sandbox,
-            approvalPolicy: effectivePolicy.approvalPolicy,
+            sandbox: policy.sandbox,
+            approvalPolicy: policy.approvalPolicy,
             config: mcpConfig,
             ephemeral: false,
           });
@@ -921,8 +864,8 @@ export class CodexDriver {
               ...(preserveRouteOverride ? { routeOverride: true, mountId: preservedMountId } : {}),
               model: sel.model,
               effort: sel.effort,
-              sandbox: effectivePolicy.sandbox,
-              approvalPolicy: effectivePolicy.approvalPolicy,
+              sandbox: policy.sandbox,
+              approvalPolicy: policy.approvalPolicy,
               promotedFrom: sourceSessionId,
             });
             return {
@@ -946,8 +889,8 @@ export class CodexDriver {
       const started = await client.startThread({
         cwd: route.cwd,
         model: sel.model,
-        sandbox: effectivePolicy.sandbox,
-        approvalPolicy: effectivePolicy.approvalPolicy,
+        sandbox: policy.sandbox,
+        approvalPolicy: policy.approvalPolicy,
         config: mcpConfig,
       });
       const threadId = started?.thread?.id;
@@ -960,8 +903,8 @@ export class CodexDriver {
         ...(preserveRouteOverride ? { routeOverride: true, mountId: preservedMountId } : {}),
         model: sel.model,
         effort: sel.effort,
-        sandbox: effectivePolicy.sandbox,
-        approvalPolicy: effectivePolicy.approvalPolicy,
+        sandbox: policy.sandbox,
+        approvalPolicy: policy.approvalPolicy,
         promotedFrom: sourceSessionId,
       });
       return {
@@ -980,8 +923,8 @@ export class CodexDriver {
     const started = await client.startThread({
       cwd: route.cwd,
       model: sel.model,
-      sandbox: effectivePolicy.sandbox,
-      approvalPolicy: effectivePolicy.approvalPolicy,
+      sandbox: policy.sandbox,
+      approvalPolicy: policy.approvalPolicy,
       config: mcpConfig,
     });
     const threadId = started?.thread?.id;
@@ -996,8 +939,8 @@ export class CodexDriver {
       ...(existing?.promotedFrom ? { promotedFrom: existing.promotedFrom } : {}),
       model: sel.model,
       effort: sel.effort,
-      sandbox: effectivePolicy.sandbox,
-      approvalPolicy: effectivePolicy.approvalPolicy,
+      sandbox: policy.sandbox,
+      approvalPolicy: policy.approvalPolicy,
     });
     if (rewound) {
       const staleId = existing.threadId;
@@ -1355,23 +1298,19 @@ export class CodexDriver {
         }
 
         let wirePromptText = promptText;
-        const turnPolicy = ensured.isBtwNode
-          ? { sandbox: 'read-only', approvalPolicy: 'on-request' }
-          : policy;
 
         if (ensured.isBtwNode) {
           const btwMeta = this.subagentBridge?.getBtwChildMeta?.(dshSessionId) || null;
           const link = this.store.getLink(dshSessionId, 'codex');
-          const parentId = btwMeta?.parentSessionId || link?.parentSessionId || agent?.session?.header?.parentSession || '';
-          const parentAgent = parentId ? this.ctx?.agents?.get?.(parentId) : null;
+          const parentAgent = btwParentAgent(this, dshSessionId, 'codex', agent);
 
           if (!link?.seededParentContext) {
             const snap = parentAgent
-              ? this._buildSnapshot(parentAgent, 14000, 0)
+              ? buildAgentTranscriptSnapshot(parentAgent, 14000, 0)
               : { text: btwMeta?.parentContextText || '', totalEntries: btwMeta?.syncedParentMsgCount || 0 };
             const ctxText = snap.text || btwMeta?.parentContextText || '';
             wirePromptText = [
-              '这是一条旁路快问（/btw）只读分支对话，仅作答疑与只读查证，不会写入主对话历史，也请不要修改任何文件。请结合当前工作区与下方主对话摘要，用清晰易读的 Markdown 直接回答用户的问题。',
+              '这是一条旁路快问（/btw）分支对话，用于临时答疑与查证，不会写入主对话历史。请结合当前工作区与下方主对话摘要，用清晰易读的 Markdown 直接回答用户的问题。',
               ctxText ? `\n<current_conversation_context>\n${ctxText}\n</current_conversation_context>` : '',
               `\n[旁路提问]\n${promptText}`,
             ].filter(Boolean).join('\n');
@@ -1384,12 +1323,12 @@ export class CodexDriver {
               });
             }
           } else if (!link.btwPromptedOnce) {
-            wirePromptText = `[旁路只读分支（/btw），仅作答疑与只读查证，不要修改任何文件]\n${promptText}`;
+            wirePromptText = `[旁路快问（/btw），不会写入主对话历史]\n${promptText}`;
             this.store.setLink(dshSessionId, { ...link, btwPromptedOnce: true });
           } else {
             const prevCount = Number(link.syncedParentMsgCount || 0);
             const deltaSnap = parentAgent
-              ? this._buildSnapshot(parentAgent, 8000, prevCount)
+              ? buildAgentTranscriptSnapshot(parentAgent, 8000, prevCount)
               : { text: '', totalEntries: prevCount };
             if (deltaSnap.text) {
               wirePromptText = `<main_conversation_new_turns>\n${deltaSnap.text}\n</main_conversation_new_turns>\n\n${promptText}`;
@@ -1399,7 +1338,7 @@ export class CodexDriver {
             }
           }
         } else if (ensured.promotedViaFork) {
-          wirePromptText = turnPolicy.sandbox === 'read-only'
+          wirePromptText = policy.sandbox === 'read-only'
             ? `[说明：本会话已由旁路/分支对话转为独立对话，当前处于只读/规划模式，请直接回应以下最新消息。]\n\n${promptText}`
             : `[说明：本会话已由旁路/分支对话转为独立主对话，现已恢复正常读写与命令权限，请直接回应以下最新消息。]\n\n${promptText}`;
         } else if (ensured.needsTranscriptSeed) {
@@ -1413,7 +1352,7 @@ export class CodexDriver {
             parts.push(`<inherited_conversation_history>\n${priorSeed}\n</inherited_conversation_history>`);
           }
           if (parts.length > 0) {
-            if (ensured.seedReason === 'promoted' && turnPolicy.sandbox !== 'read-only') {
+            if (ensured.seedReason === 'promoted' && policy.sandbox !== 'read-only') {
               parts.push('[说明：本会话已由旁路/分支对话转为独立主对话，现已恢复正常读写与命令权限，请基于以上完整上下文继续回应用户最新消息。]');
             } else if (ensured.seedReason === 'recovered') {
               parts.push('[说明：底层 Codex 线程已重建，请基于以上历史上下文继续回应用户最新消息。]');
@@ -1441,8 +1380,8 @@ export class CodexDriver {
           cwd: route.cwd,
           model: sel.model,
           effort: sel.effort || undefined,
-          sandboxPolicy: buildCodexSandboxPolicy(turnPolicy.sandbox),
-          approvalPolicy: turnPolicy.approvalPolicy,
+          sandboxPolicy: buildCodexSandboxPolicy(policy.sandbox),
+          approvalPolicy: policy.approvalPolicy,
         });
         threadState.model = sel.model;
         if (startRes?.turn?.id) {
@@ -1531,10 +1470,7 @@ export class CodexDriver {
           client?.setThreadListener(threadId, null);
           this._touchActivity(route.hostId, threadId);
         }
-        if (this.pendingDisposeHosts.has(route.hostId) && !this.hasActiveTurnsForHost(route.hostId)) {
-          this.pendingDisposeHosts.delete(route.hostId);
-          void this.disposeHost(route.hostId).catch(() => {});
-        }
+        flushPendingHostDispose(this, route.hostId);
         queue.close();
       }
     })();
@@ -1633,125 +1569,32 @@ export class CodexDriver {
       this.activeTurns.delete(threadId);
       client.setThreadListener(threadId, null);
       this._touchActivity(route.hostId, threadId);
-      if (this.pendingDisposeHosts.has(route.hostId) && !this.hasActiveTurnsForHost(route.hostId)) {
-        this.pendingDisposeHosts.delete(route.hostId);
-        void this.disposeHost(route.hostId).catch(() => {});
-      }
+      flushPendingHostDispose(this, route.hostId);
     }
-  }
-
-  _extractTranscriptEntries(agent) {
-    const entries = [];
-    const extract = (msg) => {
-      if (!msg || typeof msg !== 'object') return null;
-      if (msg.role !== 'user' && msg.role !== 'assistant') return null;
-      if (msg.source?.kind === 'runtime-context') return null;
-      let txt = '';
-      if (typeof msg.content === 'string') txt = msg.content;
-      else if (Array.isArray(msg.content)) {
-        txt = msg.content.filter((b) => b?.type === 'text' && b.text).map((b) => b.text).join('\n');
-      }
-      txt = txt.trim();
-      return txt ? `[${msg.role === 'user' ? 'User' : 'Assistant'}]\n${txt.slice(0, 2000)}` : null;
-    };
-    try {
-      if (typeof agent?.session?.messages === 'function') {
-        for (const m of agent.session.messages() || []) {
-          const line = extract(m);
-          if (line) entries.push(line);
-        }
-      }
-    } catch {}
-    if (entries.length === 0 && Array.isArray(agent?.session?.log)) {
-      for (const ev of agent.session.log) {
-        if (!ev?.data) continue;
-        if (ev.type === 'user/message' || ev.type === 'assistant/message' || ev.type === 'message') {
-          const msg = ev.data.message || ev.data;
-          const role = msg.role || (ev.type === 'user/message' ? 'user' : 'assistant');
-          const line = extract({ ...msg, role });
-          if (line) entries.push(line);
-        }
-      }
-    }
-    return entries;
-  }
-
-  _buildSnapshot(agent, maxChars = 14000, startIndex = 0) {
-    const all = this._extractTranscriptEntries(agent);
-    const slice = startIndex > 0 ? all.slice(startIndex) : all;
-    if (slice.length === 0) return { text: '', totalEntries: all.length };
-    const picked = [];
-    let total = 0;
-    for (let i = slice.length - 1; i >= 0; i--) {
-      const piece = slice[i];
-      if (total + piece.length > maxChars && picked.length > 0) break;
-      picked.unshift(piece);
-      total += piece.length + 2;
-    }
-    return { text: picked.join('\n\n'), totalEntries: all.length };
   }
 
   hasActiveTurnsForHost(hostId = null) {
-    if (!hostId) return this.activeTurns.size > 0;
-    for (const t of this.activeTurns.values()) {
-      if (t?.hostId === hostId) return true;
-    }
-    return false;
+    return hasActiveTurnsForHost(this.activeTurns, hostId);
   }
 
   async disposeHost(hostId, { deferIfBusy = false } = {}) {
-    if (deferIfBusy && this.hasActiveTurnsForHost(hostId)) {
-      this.pendingDisposeHosts.add(hostId);
-      return { disposed: false, deferred: true };
-    }
-    this.pendingDisposeHosts.delete(hostId);
-    this.clientStarts.delete(hostId);
-    const client = this.clients.get(hostId);
-    this.clients.delete(hostId);
-    this.hostLastActiveAt.delete(hostId);
-    for (const k of [...this.loadedInProc]) {
-      if (k.startsWith(`${hostId}:`)) {
-        const tid = k.slice(hostId.length + 1);
-        this.loadedInProc.delete(k);
+    return disposeDriverHost(this, hostId, {
+      deferIfBusy,
+      sessionLastActiveAt: this.threadLastActiveAt,
+      onEvictSession: (tid) => {
         this.btwSideThreads.delete(tid);
-      }
-    }
-    for (const k of [...this.threadLastActiveAt.keys()]) {
-      if (k.startsWith(`${hostId}:`)) this.threadLastActiveAt.delete(k);
-    }
-    if (client) {
-      await client.dispose();
-    }
-    return { disposed: true, deferred: false };
+      },
+    });
   }
 
   async disposeAll({ deferIfBusy = false } = {}) {
-    if (deferIfBusy) {
-      const hostIds = new Set([...this.clients.keys(), ...this.clientStarts.keys()]);
-      for (const t of this.activeTurns.values()) {
-        if (t?.hostId) hostIds.add(t.hostId);
-      }
-      const deferredHosts = [];
-      for (const hostId of hostIds) {
-        const res = await this.disposeHost(hostId, { deferIfBusy: true });
-        if (res.deferred) deferredHosts.push(hostId);
-      }
-      return { deferred: deferredHosts.length > 0, deferredHosts };
-    }
-    this.pendingDisposeHosts.clear();
-    this.clientStarts.clear();
-    if (this._idleTimer) {
-      clearInterval(this._idleTimer);
-      this._idleTimer = null;
-    }
-    const all = [...this.clients.values()];
-    this.clients.clear();
-    this.loadedInProc.clear();
-    this.threadLastActiveAt.clear();
-    this.hostLastActiveAt.clear();
-    this.btwSideThreads.clear();
-    await Promise.allSettled(all.map((c) => c.dispose()));
-    return { deferred: false, deferredHosts: [] };
+    return disposeAllDriverHosts(this, {
+      deferIfBusy,
+      onClearAll: () => {
+        this.threadLastActiveAt.clear();
+        this.btwSideThreads.clear();
+      },
+    });
   }
 }
 

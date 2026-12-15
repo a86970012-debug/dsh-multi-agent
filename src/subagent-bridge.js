@@ -1,588 +1,65 @@
 import fs from 'node:fs';
-import http from 'node:http';
-import os from 'node:os';
-import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-import {
-  REMOTE_RUNTIME_FILENAME,
-  isElectronExecutable,
-  posixPathExpr,
-  resolveLocalNodeBinary,
-} from './host-runner.js';
-import { PLUGIN_VERSION } from './version.js';
-import { MCP_TOOLS, selectMcpTools, validateMcpToolArgs } from './mcp-tools.js';
+import { selectMcpTools, validateMcpToolArgs } from './mcp-tools.js';
 import { NativeAutomationBridge } from './native-automation-bridge.js';
 import { resolveAcpModeForAgent } from './permission-bridge.js';
+import { startHostClient } from './drivers/driver-runtime.js';
+import {
+  LOCAL_MCP_BRIDGE_SCRIPT,
+  REMOTE_MCP_BRIDGE_FILENAME,
+  REMOTE_PYTHON_MCP_BRIDGE_SOURCE,
+  buildAcpMcpServersSpec,
+  buildCodexMcpConfigSpec,
+} from './subagent/mcp-scripts.js';
+import {
+  allocateRemoteTunnelPort,
+  closeLoopbackServer,
+  ensureLoopbackServerListening,
+  handleBridgeHttpRequest,
+  issueHostToken,
+  issueSessionToken,
+  removeLocalRuntimeFile,
+  resolveRuntimeFilePath,
+  verifyAuthHeader,
+  writeLocalRuntimeFile,
+} from './subagent/rpc-transport.js';
+import {
+  buildParentContextSnapshot,
+  createBridgeUserMessage,
+  extractSessionTurns,
+  extractTextFromContentBlocks,
+  formatBtwBackMessage,
+  installParentBtwSettlementGuard,
+  makeBtwLabel,
+  makeSubagentLabel,
+  parseBtwCommandInput,
+  readChildSessionTurns,
+  sanitizeSubagentName,
+} from './subagent/btw-helpers.js';
+import {
+  buildAvailableHostsList,
+  buildRouteOverrideEntry,
+  getSessionRouteOverride,
+  resolveRouteForSession,
+  resolveSpawnRoute,
+} from './subagent/route-helpers.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const LOCAL_MCP_BRIDGE_SCRIPT = path.join(__dirname, 'mcp-bridge-server.js');
-export const REMOTE_MCP_BRIDGE_FILENAME = 'dsh-mcp-bridge.py';
+export {
+  LOCAL_MCP_BRIDGE_SCRIPT,
+  REMOTE_MCP_BRIDGE_FILENAME,
+  REMOTE_PYTHON_MCP_BRIDGE_SOURCE,
+  startHostClient,
+  extractTextFromContentBlocks,
+  parseBtwCommandInput,
+  makeBtwLabel,
+  extractSessionTurns,
+  buildParentContextSnapshot,
+  formatBtwBackMessage,
+  sanitizeSubagentName,
+};
+
 const DEFAULT_WAIT_TIMEOUT_MS = 90 * 1000;
 const MAX_WAIT_TIMEOUT_MS = 120 * 1000;
-const MCP_TOOLS_JSON_B64 = Buffer.from(JSON.stringify(MCP_TOOLS), 'utf8').toString('base64');
-const SSH_FORWARD_FAILURE = /remote port forwarding failed|administratively prohibited|forwarding.*disabled/i;
-
-export function startHostClient(driver, host, engine, createClient) {
-  const { clients, clientStarts, subagentBridge } = driver;
-  const pending = clientStarts.get(host.id);
-  if (pending) return pending;
-
-  const assertCurrent = () => {
-    if (clientStarts.get(host.id) !== startup) throw new Error(`Client startup cancelled for ${host.name}`);
-  };
-  const startup = Promise.resolve().then(async () => {
-    assertCurrent();
-    let client = clients.get(host.id);
-    const finishStartup = async () => {
-      if (clientStarts.get(host.id) !== startup) await client.dispose();
-      assertCurrent();
-      return client;
-    };
-    if (client?.isAlive()) {
-      await client.ensureStarted();
-      return finishStartup();
-    }
-
-    const discardClient = async () => {
-      if (client) await client.dispose();
-      assertCurrent();
-      clients.delete(host.id);
-      for (const key of driver.loadedInProc) {
-        if (key.startsWith(`${host.id}:`)) driver.loadedInProc.delete(key);
-      }
-    };
-    await discardClient();
-
-    let forward = host.type === 'ssh' && subagentBridge?.hasEnabledMcpTools?.() && subagentBridge.port > 0;
-    for (let attempt = 0; ; attempt++) {
-      assertCurrent();
-      const options = forward ? {
-        sshReverseForward: {
-          remotePort: subagentBridge.getRemoteTunnelPort(host.id, engine),
-          localPort: subagentBridge.port,
-        },
-        remoteMcpBridgeSource: REMOTE_PYTHON_MCP_BRIDGE_SOURCE,
-        remoteBridgeRuntime: subagentBridge.getRemoteBridgeRuntime?.(host.id, engine) || null,
-      } : {};
-      client = createClient(options);
-      client.remoteMcpAvailable = host.type !== 'ssh' || Boolean(forward);
-      clients.set(host.id, client);
-      driver._touchActivity(host.id);
-      driver._ensureIdleSweeper();
-      try {
-        await client.ensureStarted();
-      } catch (err) {
-        await discardClient();
-        assertCurrent();
-        if (!forward || !SSH_FORWARD_FAILURE.test(err?.message || String(err))) throw err;
-        if (attempt === 0) {
-          subagentBridge.rotateRemoteTunnelPort(host.id, engine);
-        } else {
-          driver.logger?.warn?.(`[dsh-agent-bridge] SSH reverse forwarding failed for ${engine} on ${host.name}. Reconnecting without bridge MCP tools.`);
-          forward = false;
-        }
-        continue;
-      }
-      return finishStartup();
-    }
-  }).finally(() => {
-    if (clientStarts.get(host.id) === startup) clientStarts.delete(host.id);
-  });
-  clientStarts.set(host.id, startup);
-  return startup;
-}
-
-function timingSafeEqualStr(a, b) {
-  const bufA = Buffer.from(String(a || ''), 'utf8');
-  const bufB = Buffer.from(String(b || ''), 'utf8');
-  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-/**
- * Self-contained zero-dependency Python 3 stdio MCP server staged into remote SSH
- * isolated auth directories so remote `agy acp` / `codex app-server` can invoke
- * DSH's native `ctx.subagents` back through an SSH `-R` loopback reverse tunnel.
- */
-export const REMOTE_PYTHON_MCP_BRIDGE_SOURCE = `#!/usr/bin/env python3
-import base64
-import errno
-import json
-import os
-import sys
-import threading
-import time
-import urllib.error
-import urllib.request
-
-RUNTIME_FILE = os.environ.get("DSH_BRIDGE_RUNTIME_FILE", "").strip()
-STATIC_BRIDGE_URL = os.environ.get("DSH_BRIDGE_URL", "").rstrip("/")
-STATIC_BRIDGE_TOKEN = os.environ.get("DSH_BRIDGE_TOKEN", "")
-PARENT_SESSION_ID = os.environ.get("DSH_PARENT_SESSION_ID", "")
-PARENT_ENGINE = os.environ.get("DSH_PARENT_ENGINE", "")
-HOST_ID = os.environ.get("DSH_HOST_ID", "")
-
-NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-WRITE_LOCK = threading.Lock()
-TOOLS = json.loads(base64.b64decode("${MCP_TOOLS_JSON_B64}").decode("utf-8"))
-
-
-def resolve_runtime_endpoint():
-    url = STATIC_BRIDGE_URL
-    token = STATIC_BRIDGE_TOKEN
-    keep_session_token = token.startswith("v1.")
-    if RUNTIME_FILE:
-        try:
-            with open(os.path.expanduser(RUNTIME_FILE), "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                u = str(data.get("url") or "").strip().rstrip("/")
-                t = str(data.get("token") or "").strip()
-                if u:
-                    url = u
-                if not keep_session_token and t:
-                    token = t
-        except Exception:
-            pass
-    return url, token
-
-
-def call_bridge(action, args):
-    timeout_s = 115
-    try:
-        t = (args or {}).get("timeout_seconds")
-        if isinstance(t, (int, float)) and t > 0:
-            timeout_s = min(145, max(30, min(120, int(t)) + 25))
-    except Exception:
-        pass
-
-    last_err = "DSH_BRIDGE_URL / DSH_BRIDGE_RUNTIME_FILE is not configured"
-    for attempt in range(3):
-        bridge_url, bridge_token = resolve_runtime_endpoint()
-        if not bridge_url:
-            last_err = "DSH_BRIDGE_URL / DSH_BRIDGE_RUNTIME_FILE is not configured"
-            if attempt < 2:
-                time.sleep(0.15)
-                continue
-            return {"ok": False, "error": last_err}
-        payload = json.dumps(
-            {
-                "action": action,
-                "parentSessionId": PARENT_SESSION_ID,
-                "parentEngine": PARENT_ENGINE,
-                "hostId": HOST_ID,
-                "args": args,
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            bridge_url + "/rpc",
-            data=payload,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": "Bearer " + bridge_token,
-            },
-        )
-        try:
-            with NO_PROXY_OPENER.open(req, timeout=timeout_s) as resp:
-                raw = resp.read().decode("utf-8", "replace")
-                return json.loads(raw) if raw.strip() else {"ok": True}
-        except urllib.error.HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode("utf-8", "replace")
-            except Exception:
-                pass
-            try:
-                return json.loads(body)
-            except Exception:
-                return {"ok": False, "error": f"Bridge HTTP {e.code}: {body[:300]}"}
-        except Exception as e:
-            last_err = f"Bridge connection failed: {e}"
-            if attempt < 2 and getattr(getattr(e, "reason", e), "errno", None) == errno.ECONNREFUSED:
-                time.sleep(0.15)
-                continue
-            return {"ok": False, "error": last_err}
-    return {"ok": False, "error": last_err}
-
-
-def write_msg(obj):
-    data = json.dumps(obj, ensure_ascii=False) + "\\n"
-    with WRITE_LOCK:
-        sys.stdout.write(data)
-        sys.stdout.flush()
-
-
-def handle_tool_call(msg_id, tool_name, tool_args):
-    try:
-        res = call_bridge(tool_name, tool_args)
-        is_err = not bool(res.get("ok", False))
-        text = json.dumps(res, ensure_ascii=False, indent=2)
-        write_msg(
-            {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "content": [{"type": "text", "text": text}],
-                    "isError": is_err,
-                },
-            }
-        )
-    except Exception as e:
-        write_msg(
-            {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {"code": -32000, "message": str(e)},
-            }
-        )
-
-
-for raw_line in sys.stdin:
-    line = raw_line.strip()
-    if not line:
-        continue
-    try:
-        msg = json.loads(line)
-    except Exception:
-        continue
-    msg_id = msg.get("id")
-    if msg_id is None:
-        continue
-    method = msg.get("method") or ""
-    params = msg.get("params") or {}
-    if method == "server/discover" or method == "ping":
-        write_msg({"jsonrpc": "2.0", "id": msg_id, "result": {}})
-    elif method == "initialize":
-        write_msg(
-            {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "protocolVersion": params.get("protocolVersion") or "2025-11-25",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "dsh-subagents", "version": "${PLUGIN_VERSION}"},
-                },
-            }
-        )
-    elif method == "tools/list":
-        result = call_bridge("tools/list", {})
-        names = result.get("names") or []
-        tools = [tool for tool in TOOLS if tool["name"] in names]
-        write_msg({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools}})
-    elif method == "resources/list":
-        write_msg({"jsonrpc": "2.0", "id": msg_id, "result": {"resources": []}})
-    elif method == "prompts/list":
-        write_msg({"jsonrpc": "2.0", "id": msg_id, "result": {"prompts": []}})
-    elif method == "tools/call":
-        tool_name = params.get("name") or ""
-        tool_args = params.get("arguments", {})
-        t = threading.Thread(
-            target=handle_tool_call,
-            args=(msg_id, tool_name, tool_args),
-            daemon=True,
-        )
-        t.start()
-    else:
-        write_msg({"jsonrpc": "2.0", "id": msg_id, "result": {}})
-`;
-
-export function extractTextFromContentBlocks(blocks) {
-  if (!Array.isArray(blocks)) return '';
-  const parts = [];
-  for (const b of blocks) {
-    if (!b || typeof b !== 'object') continue;
-    if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
-      parts.push(b.text.trim());
-    }
-  }
-  return parts.join('\n\n').trim();
-}
-
-const BTW_TARGET_ALIASES = new Map([
-  ['codex', 'codex'],
-  ['cx', 'codex'],
-  ['deepseek', 'dsh'],
-  ['dsh', 'dsh'],
-  ['ds', 'dsh'],
-  ['gemini', 'antigravity'],
-  ['antigravity', 'antigravity'],
-  ['ag', 'antigravity'],
-]);
-
-function matchHostOrMountToken(token, hosts = [], mounts = []) {
-  const lower = String(token || '').trim().toLowerCase();
-  if (!lower) return null;
-  if (lower === 'local' || lower === '本机') {
-    return { host: 'local', workspace: '' };
-  }
-  for (const m of mounts || []) {
-    if (!m) continue;
-    const mid = String(m.id || '').trim().toLowerCase();
-    const mtitle = String(m.title || '').trim().toLowerCase();
-    if ((mid && mid === lower) || (mtitle && mtitle === lower)) {
-      return { host: m.hostId || '', workspace: m.id };
-    }
-  }
-  for (const h of hosts || []) {
-    if (!h) continue;
-    const hid = String(h.id || '').trim().toLowerCase();
-    const hname = String(h.name || '').trim().toLowerCase();
-    const hssh = String(h.sshTarget || '').trim().toLowerCase();
-    if ((hid && hid === lower) || (hname && hname === lower) || (hssh && hssh === lower)) {
-      return { host: h.id, workspace: '' };
-    }
-  }
-  return null;
-}
-
-/**
- * Parse `/btw [@codex | @deepseek | @gemini] [@<host-or-mount>] <question>` cleanly.
- * Only recognizes explicit engine aliases and configured host/mount selectors at the
- * start followed by whitespace or end-of-string, leaving file mentions like `@src/app.js ...` intact.
- */
-export function parseBtwCommandInput(rawInput, { hosts = [], mounts = [] } = {}) {
-  let rest = String(rawInput || '').trim();
-  if (!rest) {
-    return { target: '', explicitTarget: false, question: '' };
-  }
-
-  let target = '';
-  let explicitTarget = false;
-  let host = '';
-  let workspace = '';
-  let explicitHost = false;
-
-  const hasHostCandidates = (Array.isArray(hosts) && hosts.length > 0) || (Array.isArray(mounts) && mounts.length > 0);
-
-  for (let i = 0; i < 2; i++) {
-    const m = rest.match(/^@([^\s]+)(?:\s+([\s\S]*))?$/);
-    if (!m) break;
-    const token = m[1];
-    const remainder = String(m[2] || '').trim();
-    const mappedEngine = !explicitTarget ? BTW_TARGET_ALIASES.get(token.toLowerCase()) : null;
-    if (mappedEngine) {
-      target = mappedEngine;
-      explicitTarget = true;
-      rest = remainder;
-      continue;
-    }
-    if (!explicitHost && hasHostCandidates) {
-      const matched = matchHostOrMountToken(token, hosts, mounts);
-      if (matched) {
-        host = matched.host;
-        workspace = matched.workspace;
-        explicitHost = true;
-        rest = remainder;
-        continue;
-      }
-    }
-    break;
-  }
-
-  return {
-    target,
-    explicitTarget,
-    ...(explicitHost ? { host, workspace, explicitHost: true } : {}),
-    question: rest,
-  };
-}
-
-export function makeBtwLabel({ target = '', explicitTarget = false, question = '', hostBadge = '' } = {}) {
-  const clean = String(question || '').replace(/\s+/g, ' ').trim();
-  const shortQ = clean ? (clean.length > 36 ? `${clean.slice(0, 35)}…` : clean) : '旁路问';
-  const tags = ['BTW'];
-  if (explicitTarget && target) {
-    tags.push(target === 'codex' ? 'Codex' : target === 'antigravity' ? 'Gemini' : 'DeepSeek');
-  }
-  const cleanHost = String(hostBadge || '').trim();
-  if (cleanHost) {
-    tags.push(cleanHost);
-  }
-  return `[${tags.join(' · ')}] ${shortQ}`;
-}
-
-/**
- * Extract clean user/assistant turns from a DSH agent or raw session event log,
- * ignoring synthetic runtime-context and plugin context injections.
- */
-export function extractSessionTurns(agent = null, rawEvents = null) {
-  const turns = [];
-  const pushFromMessage = (msg) => {
-    if (!msg || typeof msg !== 'object') return;
-    const role = msg.role;
-    if (role !== 'user' && role !== 'assistant') return;
-    const srcKind = String(msg.source?.kind || '');
-    if (srcKind === 'runtime-context' || srcKind.startsWith('plugin:')) return;
-    let txt = '';
-    if (typeof msg.content === 'string') {
-      txt = msg.content;
-    } else if (Array.isArray(msg.content)) {
-      txt = extractTextFromContentBlocks(msg.content);
-    }
-    txt = txt.trim();
-    if (!txt) return;
-    turns.push({ role, text: txt });
-  };
-
-  if (agent?.session) {
-    try {
-      if (typeof agent.session.messages === 'function') {
-        const msgs = agent.session.messages();
-        if (Array.isArray(msgs)) {
-          for (const m of msgs) pushFromMessage(m);
-        }
-      }
-    } catch {}
-  }
-
-  if (turns.length === 0) {
-    const events = Array.isArray(rawEvents)
-      ? rawEvents
-      : (typeof agent?.session?.snapshotEvents === 'function'
-          ? agent.session.snapshotEvents()
-          : (Array.isArray(agent?.session?.log) ? agent.session.log : []));
-    for (const ev of events || []) {
-      if (!ev || !ev.data) continue;
-      if (ev.type === 'user/message' || ev.type === 'assistant/message' || ev.type === 'message') {
-        const msg = ev.data.message || ev.data;
-        const role = msg.role || (ev.type === 'user/message' ? 'user' : ev.type === 'assistant/message' ? 'assistant' : '');
-        pushFromMessage(role ? { ...msg, role } : msg);
-      }
-    }
-  }
-
-  return turns;
-}
-
-export function buildParentContextSnapshot(agent, { maxChars = 14000, startIndex = 0 } = {}) {
-  const all = extractSessionTurns(agent);
-  const slice = startIndex > 0 ? all.slice(startIndex) : all;
-  if (slice.length === 0) return { text: '', totalTurns: all.length };
-  const picked = [];
-  let total = 0;
-  for (let i = slice.length - 1; i >= 0; i--) {
-    const t = slice[i];
-    const piece = `[${t.role === 'user' ? 'User' : 'Assistant'}]\n${t.text.slice(0, 2000)}`;
-    if (total + piece.length > maxChars && picked.length > 0) break;
-    picked.unshift(piece);
-    total += piece.length + 2;
-  }
-  return { text: picked.join('\n\n'), totalTurns: all.length };
-}
-
-/**
- * Format a `[BTW]` child session's Q&A into a crisp Markdown block ready to
- * insert into the parent conversation's composer or send directly as a follow-up.
- */
-export function formatBtwBackMessage({
-  label = '',
-  turns = [],
-  fallbackQuestion = '',
-  fallbackAnswer = '',
-  note = '',
-  mode = 'latest',
-} = {}) {
-  const cleanLabel = String(label || '[BTW] 旁路对话').trim();
-  const cleanNote = String(note || '').trim();
-  const list = Array.isArray(turns) ? turns.filter((t) => t && t.text) : [];
-
-  const blocks = [];
-  blocks.push(`> **来自旁路对话「${cleanLabel}」的结论**：`);
-
-  if (mode === 'full' && list.length > 0) {
-    const body = list
-      .map((t) => `**${t.role === 'user' ? '问' : '答'}**：\n${t.text}`)
-      .join('\n\n---\n\n');
-    blocks.push(body);
-  } else {
-    const firstUser = list.find((t) => t.role === 'user')?.text || String(fallbackQuestion || '').trim();
-    const lastUser = [...list].reverse().find((t) => t.role === 'user')?.text || firstUser;
-    const lastAssistant = [...list].reverse().find((t) => t.role === 'assistant')?.text || String(fallbackAnswer || '').trim();
-
-    if (firstUser) {
-      const qPreview = firstUser.length > 220 ? `${firstUser.slice(0, 219)}…` : firstUser;
-      blocks[0] += `\n> 问题：${qPreview.replace(/\r?\n/g, ' ')}`;
-    }
-    if (lastUser && lastUser !== firstUser) {
-      const followPreview = lastUser.length > 220 ? `${lastUser.slice(0, 219)}…` : lastUser;
-      blocks[0] += `\n> 最新追问：${followPreview.replace(/\r?\n/g, ' ')}`;
-    }
-    if (lastAssistant) {
-      blocks.push(lastAssistant);
-    } else {
-      blocks.push('（该旁路节点尚未生成最终回复）');
-    }
-  }
-
-  if (cleanNote) {
-    blocks.push(cleanNote);
-  }
-
-  return blocks.join('\n\n').trim();
-}
-
-function createBridgeUserMessage(text) {
-  return Object.freeze({
-    id: crypto.randomUUID(),
-    role: 'user',
-    content: Object.freeze([{ type: 'text', text: String(text || '') }]),
-    source: Object.freeze({ kind: 'user' }),
-  });
-}
-
-export function sanitizeSubagentName(raw) {
-  if (typeof raw !== 'string') return undefined;
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 32);
-  if (!cleaned || cleaned === 'lead' || !/^[a-z]/.test(cleaned)) {
-    return undefined;
-  }
-  return cleaned;
-}
-
-function makeSubagentLabel(target, label, prompt, hostBadge = '') {
-  const tag = target === 'codex' ? 'Codex' : target === 'antigravity' ? 'Antigravity' : 'DeepSeek';
-  const cleanHost = String(hostBadge || '').trim();
-  const prefix = cleanHost ? `[${tag} · ${cleanHost}]` : `[${tag}]`;
-  const raw = (typeof label === 'string' && label.trim())
-    ? label.trim()
-    : String(prompt || '').replace(/\s+/g, ' ').trim();
-  const base = raw ? raw.slice(0, 48) : '子任务';
-  if (base.toLowerCase().startsWith(prefix.toLowerCase())) return base;
-  if (!cleanHost && base.toLowerCase().startsWith(`[${tag.toLowerCase()}]`)) return base;
-  return `${prefix} ${base}`;
-}
-
-function readRequestBody(req, maxBytes = 2 * 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    req.on('data', (chunk) => {
-      total += chunk.length;
-      if (total > maxBytes) {
-        reject(new Error('Request body too large'));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      try {
-        const text = Buffer.concat(chunks).toString('utf8');
-        resolve(text.trim() ? JSON.parse(text) : {});
-      } catch (err) {
-        reject(new Error(`Invalid JSON body: ${err?.message || err}`));
-      }
-    });
-    req.on('error', reject);
-  });
-}
 
 /**
  * Bridges external agents (Antigravity ACP & Codex app-server) to DSH's native
@@ -620,7 +97,7 @@ export class SubagentBridge {
     this.childLabels = new Map(); // childId -> initial durable display label
     this.sessionRouteOverrides = new Map(); // sessionId -> { hostId, mountId, cwd, label, mountTitle, isRemote }
     this.activations = new Map(); // childId -> record
-    this.btwNodes = new Map(); // childId -> read-only BTW child metadata
+    this.btwNodes = new Map(); // childId -> BTW child metadata
     this.promotedSessions = new Map(); // newStandaloneId -> { sourceSessionId, sourceLink, sourceBtwMeta, sourceRouteOverride, createdAt }
     this.guardedParents = new WeakMap(); // parentAgent -> restore()
     this.guardedParentRestorers = new Map(); // parentSessionId -> restore()
@@ -636,50 +113,23 @@ export class SubagentBridge {
 
   /**
    * Suppress DSH's automatic `subagent-settled` / `subagent-report` wakeups on
-   * the parent agent ONLY when the sender is a read-only `[BTW]` child node.
+   * the parent agent ONLY when the sender is a `[BTW]` child node.
    * This guarantees multi-turn follow-ups inside a right-sidebar `[BTW]` tab
    * never pollute or trigger turns in the main conversation unless the user
    * explicitly clicks "填入原对话" / "直接发回" or runs `/btw-back`.
    * Normal (non-BTW) subagents are completely unaffected.
    */
   installParentBtwSettlementGuard(parentAgent) {
-    if (!parentAgent || typeof parentAgent !== 'object') return;
-    if (this.guardedParents.has(parentAgent)) return;
+    installParentBtwSettlementGuard({
+      parentAgent,
+      guardedParents: this.guardedParents,
+      guardedParentRestorers: this.guardedParentRestorers,
+      isBtwChild: (senderId) => this.isBtwChild(senderId),
+    });
+  }
 
-    const shouldSuppress = (input) => {
-      const src = input?.source;
-      if (!src || (src.kind !== 'subagent-settled' && src.kind !== 'subagent-report')) {
-        return false;
-      }
-      const senderId = String(src.senderSessionId || '');
-      return Boolean(senderId && this.isBtwChild(senderId));
-    };
-
-    const originals = {};
-    for (const method of ['followup', 'steer', 'inject']) {
-      if (typeof parentAgent[method] !== 'function') continue;
-      const orig = parentAgent[method];
-      originals[method] = orig;
-      parentAgent[method] = function wrappedBtwGuard(input, ...rest) {
-        if (shouldSuppress(input)) return;
-        return orig.call(this, input, ...rest);
-      };
-    }
-
-    const restore = () => {
-      for (const [method, orig] of Object.entries(originals)) {
-        try {
-          if (parentAgent[method]?.name === 'wrappedBtwGuard') {
-            parentAgent[method] = orig;
-          }
-        } catch {}
-      }
-    };
-    this.guardedParents.set(parentAgent, restore);
-    const parentId = String(parentAgent?.id || parentAgent?.session?.id || '');
-    if (parentId) {
-      this.guardedParentRestorers.set(parentId, restore);
-    }
+  getRemoteMcpBridgeSource() {
+    return REMOTE_PYTHON_MCP_BRIDGE_SOURCE;
   }
 
   isEnabled() {
@@ -720,54 +170,85 @@ export class SubagentBridge {
     return Boolean(this.codex?.isEnabled?.() || this.antigravity?.isEnabled?.());
   }
 
+  _resolveConfiguredMaxDepth(subagentsSvc = this._getSubagentsService()) {
+    if (!subagentsSvc || typeof subagentsSvc.resolveMaxDepth !== 'function') {
+      return 1;
+    }
+    try {
+      const raw = subagentsSvc.resolveMaxDepth();
+      if (raw === undefined || raw === null) return undefined;
+      const n = Number(raw);
+      return Number.isInteger(n) && n >= 0 ? n : 1;
+    } catch (err) {
+      this.logger?.warn?.(`[dsh-agent-bridge] subagents.resolveMaxDepth() failed: ${err?.message || err}`);
+      return 1;
+    }
+  }
+
   _isAtMaxDelegationDepth(agent, sessionId) {
-    const svc = this._getSubagentsService();
-    const maxDepth = Math.max(1, Number(svc?.resolveMaxDepth?.() ?? 1));
-    const rawDepth = Number(agent?.session?.header?.delegationDepth ?? agent?.options?.subagentDepth ?? 0);
-    const effectiveDepth = Number.isFinite(rawDepth) && rawDepth > 0
-      ? rawDepth
+    const maxDepth = this._resolveConfiguredMaxDepth();
+    if (maxDepth === undefined) return false;
+    if (maxDepth === 0) return true;
+    const headerDepth = Number(agent?.session?.header?.delegationDepth);
+    const runtimeDepth = Number(agent?.options?.subagentDepth);
+    const knownMax = Math.max(
+      Number.isFinite(headerDepth) && headerDepth > 0 ? headerDepth : 0,
+      Number.isFinite(runtimeDepth) && runtimeDepth > 0 ? runtimeDepth : 0
+    );
+    const effectiveDepth = knownMax > 0
+      ? knownMax
       : (this.isChildSession(agent, sessionId) ? 1 : 0);
     return effectiveDepth >= maxDepth;
   }
 
+  _isNativeBridgeGloballyEligible() {
+    if (this._disposed || !this.canSpawnNativeBtw() || !this._anyExternalEngineEnabled()) {
+      return false;
+    }
+    const maxDepth = this._resolveConfiguredMaxDepth();
+    return maxDepth === undefined || maxDepth > 0;
+  }
+
+  _isEligibleForNativeTools(scope) {
+    if (!this._isNativeBridgeGloballyEligible()) {
+      return false;
+    }
+    if (scope === undefined) return true;
+    const agent = scope?.agent ?? scope;
+    const provider = String(scope?.modelSelection?.provider || agent?.model?.current?.()?.provider || '').trim();
+    if (provider && this._getExternalProviders().has(provider)) {
+      return false;
+    }
+    const sid = String(agent?.id || agent?.session?.id || '').trim();
+    if (sid && this.isBtwChild(sid)) {
+      return false;
+    }
+    if (this._isAtMaxDelegationDepth(agent, sid)) {
+      return false;
+    }
+    return true;
+  }
+
   /**
-   * Build and register the 5 cross-engine/cross-host subagent tools on DSH's
-   * native `ctx.tools` registry so native presets (`standard`, `ptc`, `minimal`,
-   * `cordis`, and custom presets) have the exact same delegation capabilities as
-   * external MCP callers (`codex` / `antigravity`).
+   * Expose the 5 cross-engine/cross-host subagent tools on DSH's native `ctx.tools`
+   * registry via DSH 0.3 `tools.include()` per-scope lookup so native presets
+   * (`standard`, `ptc`, `minimal`, `cordis`, etc.) have the exact same delegation
+   * capabilities as external MCP callers (`codex` / `antigravity`).
    *
-   * Uses `when` step-time admission so:
+   * Per-scope filtering guarantees:
    *  - external providers (`codex`, `antigravity`) never receive duplicate schemas;
    *  - toggling `subagents.enabled` or engine toggles takes effect immediately;
-   *  - `[BTW]` read-only branches and agents at/beyond `maxDepth` do not see them;
+   *  - `[BTW]` branches and agents at/beyond `maxDepth` (including `maxDepth=0`) do not see them;
    *  - `dsh_schedule` / `dsh_job` are intentionally omitted so native preset tool
    *    budgets stay untouched.
    */
   registerNativeTools(toolsService) {
-    if (!toolsService || typeof toolsService.register !== 'function') {
+    if (!toolsService || (typeof toolsService.include !== 'function' && typeof toolsService.register !== 'function')) {
       return { definitions: new Map(), dispose: () => {} };
     }
     const nativeToolSpecs = selectMcpTools({ subagents: true, schedule: false, jobs: false });
     const disposers = [];
     const definitions = new Map();
-    const when = (context = {}) => {
-      if (this._disposed || !this.canSpawnNativeBtw() || !this._anyExternalEngineEnabled()) {
-        return false;
-      }
-      const agent = context.agent;
-      const provider = String(context.modelSelection?.provider || agent?.model?.current?.()?.provider || '').trim();
-      if (provider && this._getExternalProviders().has(provider)) {
-        return false;
-      }
-      const sid = String(agent?.id || agent?.session?.id || '').trim();
-      if (sid && this.isBtwChild(sid)) {
-        return false;
-      }
-      if (this._isAtMaxDelegationDepth(agent, sid)) {
-        return false;
-      }
-      return true;
-    };
 
     const toLosslessJson = (value) => JSON.parse(JSON.stringify(value));
     const isConcurrencySafeByName = (toolName) => toolName !== 'dsh_send_subagent_message';
@@ -818,12 +299,35 @@ export class SubagentBridge {
           return toLosslessJson(result && typeof result === 'object' ? result : { ok: true, value: result ?? null });
         },
       };
+      definitions.set(tool.name, definition);
+    }
+
+    const allDefs = [...definitions.values()];
+    if (typeof toolsService.include === 'function') {
+      const scopedRegistry = {
+        get: (name, scope) => {
+          if (!this._isEligibleForNativeTools(scope)) return undefined;
+          return definitions.get(name);
+        },
+        getAll: (scope) => {
+          if (!this._isEligibleForNativeTools(scope)) return [];
+          return allDefs;
+        },
+      };
       try {
-        const unregister = toolsService.register(definition, { when });
-        definitions.set(tool.name, definition);
+        const unregister = toolsService.include(scopedRegistry);
         if (typeof unregister === 'function') disposers.push(unregister);
       } catch (err) {
-        this.logger?.warn?.(`[dsh-agent-bridge] failed to register native tool ${tool.name}: ${err?.message || err}`);
+        this.logger?.warn?.(`[dsh-agent-bridge] failed to include native bridge tool registry: ${err?.message || err}`);
+      }
+    } else {
+      for (const definition of allDefs) {
+        try {
+          const unregister = toolsService.register(definition);
+          if (typeof unregister === 'function') disposers.push(unregister);
+        } catch (err) {
+          this.logger?.warn?.(`[dsh-agent-bridge] failed to register native tool ${definition.name}: ${err?.message || err}`);
+        }
       }
     }
 
@@ -873,26 +377,11 @@ export class SubagentBridge {
   }
 
   getSessionRouteOverride(sessionId) {
-    const sid = String(sessionId || '');
-    if (!sid) return null;
-    const live = this.sessionRouteOverrides.get(sid);
-    if (live) return live;
-    try {
-      const link = this.store?.getLink?.(sid);
-      if (link?.routeOverride && link.hostId && link.cwd) {
-        const host = this.store?.getHost?.(link.hostId);
-        const mount = link.mountId ? this.store?.getMount?.(link.mountId) : null;
-        return {
-          hostId: link.hostId,
-          mountId: link.mountId || null,
-          cwd: link.cwd,
-          label: host?.name || link.hostId,
-          mountTitle: mount?.title || '',
-          isRemote: host ? host.type === 'ssh' : link.hostId !== 'local',
-        };
-      }
-    } catch {}
-    return null;
+    return getSessionRouteOverride({
+      sessionId,
+      sessionRouteOverrides: this.sessionRouteOverrides,
+      store: this.store,
+    });
   }
 
   /**
@@ -902,63 +391,14 @@ export class SubagentBridge {
    * `mountManager.resolveRouteForCwd(rawCwd)` for standard same-host sessions.
    */
   resolveRouteForSession(dshSessionId, rawCwd) {
-    const sid = String(dshSessionId || '');
-    if (sid) {
-      let override = this.sessionRouteOverrides.get(sid) || null;
-      if (!override) {
-        const promo = this.promotedSessions.get(sid) || null;
-        if (promo?.sourceRouteOverride) {
-          override = promo.sourceRouteOverride;
-        } else if (promo?.sourceLink?.routeOverride && promo.sourceLink.hostId && promo.sourceLink.cwd) {
-          override = {
-            hostId: promo.sourceLink.hostId,
-            mountId: promo.sourceLink.mountId || null,
-            cwd: promo.sourceLink.cwd,
-            label: '',
-            mountTitle: '',
-            isRemote: promo.sourceLink.hostId !== 'local',
-          };
-        }
-      }
-      if (!override) {
-        try {
-          const link = this.store?.getLink?.(sid);
-          if (link?.routeOverride && link.hostId && link.cwd) {
-            override = {
-              hostId: link.hostId,
-              mountId: link.mountId || null,
-              cwd: link.cwd,
-              label: '',
-              mountTitle: '',
-              isRemote: link.hostId !== 'local',
-            };
-          }
-        } catch {}
-      }
-
-      if (override) {
-        const host = this.store?.getHost?.(override.hostId) || null;
-        if (!host) {
-          return {
-            ok: false,
-            code: 'HOST_NOT_FOUND',
-            reason: `该跨主机对话绑定的目标主机「${override.label || override.hostId}」已不存在，请在「设置 → 外部 Agent」中检查主机配置。`,
-          };
-        }
-        const mount = override.mountId ? (this.store?.getMount?.(override.mountId) || null) : null;
-        return {
-          ok: true,
-          isRemote: host.type === 'ssh',
-          isOverride: true,
-          host,
-          hostId: host.id,
-          label: host.name || host.id,
-          mount,
-          cwd: override.cwd,
-        };
-      }
-    }
-    return this.mountManager.resolveRouteForCwd(rawCwd);
+    return resolveRouteForSession({
+      dshSessionId,
+      rawCwd,
+      sessionRouteOverrides: this.sessionRouteOverrides,
+      promotedSessions: this.promotedSessions,
+      store: this.store,
+      mountManager: this.mountManager,
+    });
   }
 
   isBtwChild(sessionId) {
@@ -988,7 +428,6 @@ export class SubagentBridge {
           model: link.model || '',
           label: link.btwLabel || '[BTW]',
           question: link.btwQuestion || '',
-          readOnly: true,
           forkedFromParentThread: Boolean(link.forkedFromParentThread),
           parentContextText: '',
           syncedParentMsgCount: Number(link.syncedParentMsgCount || 0),
@@ -1027,23 +466,7 @@ export class SubagentBridge {
   }
 
   getRemoteTunnelPort(hostId, engine = 'antigravity', { rotate = false } = {}) {
-    if (!hostId || hostId === 'local') return 0;
-    const eng = String(engine || 'antigravity').trim().toLowerCase() || 'antigravity';
-    const key = `${hostId}:${eng}`;
-    const current = this.remotePorts.get(key);
-    if (current && !rotate) return current;
-
-    // Track bridge allocations locally. OpenSSH validates the remote bind.
-    const usedPorts = new Set(this.remotePorts.values());
-    const hash = crypto.createHash('sha256').update(`${key}:${this.token.slice(0, 8)}`).digest();
-    const start = rotate ? crypto.randomInt(5700) : hash.readUInt16BE(0) % 5700;
-    for (let offset = 0; offset < 5700; offset++) {
-      const port = 43200 + ((start + offset) % 5700);
-      if (usedPorts.has(port)) continue;
-      this.remotePorts.set(key, port);
-      return port;
-    }
-    throw new Error('No SSH reverse forwarding ports available');
+    return allocateRemoteTunnelPort(this.remotePorts, this.token, hostId, engine, { rotate });
   }
 
   rotateRemoteTunnelPort(hostId, engine = 'antigravity') {
@@ -1051,42 +474,20 @@ export class SubagentBridge {
   }
 
   _getRuntimeFilePath() {
-    if (typeof this.store?.getBridgeRuntimeFile === 'function') {
-      return this.store.getBridgeRuntimeFile();
-    }
-    const base = this.store?.dataDir || path.join(os.tmpdir(), 'dsh-agent-bridge');
-    return path.join(base, 'runtime', 'bridge-endpoint.json');
+    return resolveRuntimeFilePath(this.store);
   }
 
   _writeLocalRuntimeFile() {
     if (this._disposed || this.port <= 0) return '';
     const runtimeFile = this._getRuntimeFilePath();
-    try {
-      fs.mkdirSync(path.dirname(runtimeFile), { recursive: true });
-      const payload = JSON.stringify(
-        {
-          url: this.getLocalUrl(),
-          token: this.token,
-          pid: process.pid,
-          instanceNonce: this.instanceNonce,
-          updatedAt: new Date().toISOString(),
-        },
-        null,
-        2
-      ) + '\n';
-      const tmp = `${runtimeFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-      fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
-      try {
-        fs.renameSync(tmp, runtimeFile);
-      } catch {
-        fs.writeFileSync(runtimeFile, payload, { encoding: 'utf8', mode: 0o600 });
-        try { fs.unlinkSync(tmp); } catch {}
-      }
-      try { fs.chmodSync(runtimeFile, 0o600); } catch {}
-      this._localRuntimeWritten = true;
-    } catch (err) {
-      this.logger?.warn?.('[dsh-agent-bridge] Failed to write bridge runtime endpoint file:', err);
-    }
+    const ok = writeLocalRuntimeFile({
+      runtimeFile,
+      url: this.getLocalUrl(),
+      token: this.token,
+      instanceNonce: this.instanceNonce,
+      logger: this.logger,
+    });
+    if (ok) this._localRuntimeWritten = true;
     return runtimeFile;
   }
 
@@ -1101,24 +502,11 @@ export class SubagentBridge {
   _removeLocalRuntimeFile() {
     const runtimeFile = this._getRuntimeFilePath();
     this._localRuntimeWritten = false;
-    try {
-      if (!fs.existsSync(runtimeFile)) return;
-      const parsed = JSON.parse(fs.readFileSync(runtimeFile, 'utf8'));
-      if (parsed?.pid === process.pid && parsed?.instanceNonce === this.instanceNonce) {
-        fs.unlinkSync(runtimeFile);
-      }
-    } catch {}
+    removeLocalRuntimeFile({ runtimeFile, instanceNonce: this.instanceNonce });
   }
 
   issueHostToken(hostId) {
-    const hid = String(hostId || '').trim();
-    if (!hid || hid === 'local') return this.token;
-    const hidB64 = Buffer.from(hid, 'utf8').toString('base64url');
-    const sig = crypto
-      .createHmac('sha256', this.token)
-      .update(`v1h.${hidB64}`)
-      .digest('hex');
-    return `v1h.${hidB64}.${sig}`;
+    return issueHostToken(this.token, hostId);
   }
 
   getRemoteBridgeRuntime(hostId, engine = 'antigravity') {
@@ -1132,68 +520,11 @@ export class SubagentBridge {
   }
 
   issueSessionToken(parentSessionId, hostId = 'local') {
-    const sid = String(parentSessionId || '').trim();
-    const hid = String(hostId || 'local').trim() || 'local';
-    if (!sid) return this.token;
-    const sidB64 = Buffer.from(sid, 'utf8').toString('base64url');
-    const hidB64 = Buffer.from(hid, 'utf8').toString('base64url');
-    const sig = crypto
-      .createHmac('sha256', this.token)
-      .update(`v1.${sidB64}.${hidB64}`)
-      .digest('hex');
-    return `v1.${sidB64}.${hidB64}.${sig}`;
+    return issueSessionToken(this.token, parentSessionId, hostId);
   }
 
   _verifyAuthHeader(authHeader) {
-    const raw = String(authHeader || '').trim();
-    if (!raw.startsWith('Bearer ')) return { ok: false };
-    const presented = raw.slice(7).trim();
-    if (!presented) return { ok: false };
-
-    if (timingSafeEqualStr(presented, this.token)) {
-      return { ok: true, kind: 'runtime', boundParentSessionId: '', boundHostId: '' };
-    }
-
-    if (presented.startsWith('v1h.')) {
-      const parts = presented.split('.');
-      if (parts.length === 3) {
-        const [, hidB64, sig] = parts;
-        const expectedSig = crypto
-          .createHmac('sha256', this.token)
-          .update(`v1h.${hidB64}`)
-          .digest('hex');
-        if (timingSafeEqualStr(sig, expectedSig)) {
-          try {
-            const boundHostId = Buffer.from(hidB64, 'base64url').toString('utf8');
-            if (boundHostId) {
-              return { ok: true, kind: 'host', boundParentSessionId: '', boundHostId };
-            }
-          } catch {}
-        }
-      }
-      return { ok: false };
-    }
-
-    if (presented.startsWith('v1.')) {
-      const parts = presented.split('.');
-      if (parts.length === 4) {
-        const [, sidB64, hidB64, sig] = parts;
-        const expectedSig = crypto
-          .createHmac('sha256', this.token)
-          .update(`v1.${sidB64}.${hidB64}`)
-          .digest('hex');
-        if (timingSafeEqualStr(sig, expectedSig)) {
-          try {
-            const boundParentSessionId = Buffer.from(sidB64, 'base64url').toString('utf8');
-            const boundHostId = Buffer.from(hidB64, 'base64url').toString('utf8');
-            if (boundParentSessionId) {
-              return { ok: true, kind: 'session', boundParentSessionId, boundHostId };
-            }
-          } catch {}
-        }
-      }
-    }
-    return { ok: false };
+    return verifyAuthHeader(this.token, authHeader);
   }
 
   _resolveSharedMcpParentSession({ parentEngine = '', hostId = 'local', action = '', args = {} } = {}) {
@@ -1263,50 +594,8 @@ export class SubagentBridge {
     return '';
   }
 
-  async ensureListening() {
-    if (this._disposed) throw new Error('SubagentBridge disposed');
-    if (this.server && this.port > 0) return this.port;
-    if (this.listenPromise) return this.listenPromise;
-    const server = http.createServer((req, res) => {
-      this._handleHttpRequest(req, res).catch((err) => {
-        this.logger?.warn?.('[dsh-agent-bridge] SubagentBridge HTTP error:', err);
-        if (!res.headersSent) {
-          res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: err?.message || String(err) }));
-        }
-      });
-    });
-    this.server = server;
-
-    this.listenPromise = new Promise((resolve, reject) => {
-      const onClose = () => reject(new Error('SubagentBridge closed before listening'));
-      server.once('close', onClose);
-      server.once('error', reject);
-      if (this._disposed) {
-        server.close();
-        return;
-      }
-      server.listen(0, '127.0.0.1', () => {
-        server.removeListener('close', onClose);
-        if (this._disposed || this.server !== server) {
-          server.close();
-          reject(new Error('SubagentBridge disposed'));
-          return;
-        }
-        const addr = server.address();
-        this.port = typeof addr === 'object' && addr ? addr.port : 0;
-        this._writeLocalRuntimeFile();
-        server.unref?.();
-        resolve(this.port);
-      });
-    }).catch((err) => {
-      if (this.server === server) {
-        this.server = null;
-        this.listenPromise = null;
-      }
-      throw err;
-    });
-    return this.listenPromise;
+  ensureListening() {
+    return ensureLoopbackServerListening(this);
   }
 
   getLocalUrl() {
@@ -1327,50 +616,13 @@ export class SubagentBridge {
     if (!this.hasEnabledMcpTools()) return [];
     const hostId = String(host?.id || 'local');
     this.lastRegisteredParentByHostEngine.set(`${hostId}:${parentEngine}`, String(dshSessionId));
-
-    // Keep ACP `mcpServers` env 100% static across restarts and across sessions (no random port,
-    // no random token, no per-session ID). `agy acp` hashes dynamic MCP specs into tool name
-    // suffixes (`dsh-subagents_<hash8>`), so static env prevents prompt-cache invalidation on
-    // DSH restarts and prevents spawning an extra persistent MCP Node process per conversation.
-    if (host?.type === 'local') {
-      const runtimeFile = this._ensureLocalRuntimeFile();
-      const nodeBin = resolveLocalNodeBinary();
-      const env = [
-        { name: 'DSH_BRIDGE_RUNTIME_FILE', value: runtimeFile },
-        { name: 'DSH_PARENT_ENGINE', value: String(parentEngine) },
-        { name: 'DSH_HOST_ID', value: hostId },
-      ];
-      if (isElectronExecutable(nodeBin)) {
-        env.push({ name: 'ELECTRON_RUN_AS_NODE', value: '1' });
-      }
-      return [
-        {
-          name: 'dsh-subagents',
-          command: nodeBin,
-          args: [LOCAL_MCP_BRIDGE_SCRIPT],
-          env,
-        },
-      ];
-    }
-
-    if (host?.type === 'ssh' && authDir) {
-      const cleanAuth = authDir.replace(/\/+$/, '');
-      const remoteExpr = posixPathExpr(`${cleanAuth}/${REMOTE_MCP_BRIDGE_FILENAME}`);
-      return [
-        {
-          name: 'dsh-subagents',
-          command: 'sh',
-          args: ['-c', `exec python3 ${remoteExpr}`],
-          env: [
-            { name: 'DSH_BRIDGE_RUNTIME_FILE', value: `${cleanAuth}/${REMOTE_RUNTIME_FILENAME}` },
-            { name: 'DSH_PARENT_ENGINE', value: String(parentEngine) },
-            { name: 'DSH_HOST_ID', value: hostId },
-          ],
-        },
-      ];
-    }
-
-    return [];
+    return buildAcpMcpServersSpec({
+      host,
+      parentEngine,
+      hostId,
+      authDir,
+      ensureLocalRuntimeFile: () => this._ensureLocalRuntimeFile(),
+    });
   }
 
   async getCodexMcpConfig({ host, dshSessionId, agent, parentEngine = 'codex', authDir = '' } = {}) {
@@ -1385,179 +637,19 @@ export class SubagentBridge {
 
     if (!this.hasEnabledMcpTools()) return null;
     const hostId = String(host?.id || 'local');
-    const sessionToken = this.issueSessionToken(dshSessionId, hostId);
-
-    if (host?.type === 'local') {
-      const runtimeFile = this._ensureLocalRuntimeFile();
-      const nodeBin = resolveLocalNodeBinary();
-      return {
-        mcp_servers: {
-          'dsh-subagents': {
-            command: nodeBin,
-            args: [LOCAL_MCP_BRIDGE_SCRIPT],
-            env: {
-              DSH_BRIDGE_RUNTIME_FILE: runtimeFile,
-              DSH_BRIDGE_TOKEN: sessionToken,
-              DSH_PARENT_SESSION_ID: String(dshSessionId),
-              DSH_PARENT_ENGINE: String(parentEngine),
-              DSH_HOST_ID: hostId,
-              ...(isElectronExecutable(nodeBin) ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
-            },
-          },
-        },
-      };
-    }
-
-    if (host?.type === 'ssh' && authDir) {
-      const cleanAuth = authDir.replace(/\/+$/, '');
-      const remoteExpr = posixPathExpr(`${cleanAuth}/${REMOTE_MCP_BRIDGE_FILENAME}`);
-      return {
-        mcp_servers: {
-          'dsh-subagents': {
-            command: 'sh',
-            args: ['-c', `exec python3 ${remoteExpr}`],
-            env: {
-              DSH_BRIDGE_RUNTIME_FILE: `${cleanAuth}/${REMOTE_RUNTIME_FILENAME}`,
-              DSH_BRIDGE_TOKEN: sessionToken,
-              DSH_PARENT_SESSION_ID: String(dshSessionId),
-              DSH_PARENT_ENGINE: String(parentEngine),
-              DSH_HOST_ID: hostId,
-            },
-          },
-        },
-      };
-    }
-
-    return null;
+    return buildCodexMcpConfigSpec({
+      host,
+      dshSessionId,
+      parentEngine,
+      hostId,
+      authDir,
+      sessionToken: this.issueSessionToken(dshSessionId, hostId),
+      ensureLocalRuntimeFile: () => this._ensureLocalRuntimeFile(),
+    });
   }
 
-  async _handleHttpRequest(req, res) {
-    const sendJson = (status, data) => {
-      if (res.destroyed) return;
-      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(data));
-    };
-
-    const auth = this._verifyAuthHeader(req.headers?.authorization);
-    if (!auth.ok) {
-      sendJson(401, { ok: false, error: 'Unauthorized' });
-      return;
-    }
-
-    if (req.method !== 'POST' || req.url !== '/rpc') {
-      sendJson(404, { ok: false, error: 'Not found' });
-      return;
-    }
-
-    const rpcAbort = new AbortController();
-    const onFinish = () => res.off('close', onClose);
-    const onClose = () => {
-      res.off('finish', onFinish);
-      if (!res.writableEnded) rpcAbort.abort();
-    };
-    res.once('close', onClose);
-    res.once('finish', onFinish);
-
-    let body;
-    try {
-      body = await readRequestBody(req);
-    } catch (err) {
-      sendJson(400, { ok: false, error: err?.message || 'Invalid body' });
-      return;
-    }
-
-    const action = String(body?.action || '').trim();
-    const tools = this.getEnabledMcpTools();
-    if (action === 'tools/list') {
-      sendJson(200, { ok: true, names: tools.map(({ name }) => name) });
-      return;
-    }
-    const tool = tools.find(({ name }) => name === action);
-    if (!tool) {
-      sendJson(403, { ok: false, error: `Bridge tool unavailable: ${action}` });
-      return;
-    }
-    const args = body.args === undefined ? {} : body.args;
-    if (!validateMcpToolArgs(tool, args)) {
-      sendJson(400, { ok: false, error: `Invalid arguments for ${action}` });
-      return;
-    }
-    const rawParentSessionId = String(body.parentSessionId || '').trim();
-    const parentEngine = String(body.parentEngine || '').trim();
-    const rawHostId = String(body.hostId || '').trim();
-    if (auth.boundHostId && rawHostId && rawHostId !== auth.boundHostId) {
-      sendJson(403, { ok: false, error: 'Token hostId mismatch' });
-      return;
-    }
-    const hostId = auth.boundHostId || rawHostId || 'local';
-
-    let parentSessionId = '';
-    if (auth.kind === 'session') {
-      if (rawParentSessionId && rawParentSessionId !== auth.boundParentSessionId) {
-        sendJson(403, { ok: false, error: 'Session token mismatch for parentSessionId' });
-        return;
-      }
-      parentSessionId = auth.boundParentSessionId;
-    } else if (rawParentSessionId) {
-      const explicitAgent = this.ctx?.agents?.get?.(rawParentSessionId);
-      if (!explicitAgent || this.isChildSession(explicitAgent, rawParentSessionId)) {
-        sendJson(403, { ok: false, error: 'Invalid or unauthorized parentSessionId' });
-        return;
-      }
-      if (auth.boundHostId) {
-        const route = this.resolveRouteForSession(rawParentSessionId, explicitAgent.session?.header?.cwd || '');
-        if (!route?.ok || route.hostId !== auth.boundHostId) {
-          sendJson(403, { ok: false, error: 'Host token cannot target session on another host' });
-          return;
-        }
-      }
-      parentSessionId = rawParentSessionId;
-    } else {
-      parentSessionId = await this._resolveSharedMcpParentSessionAsync({ parentEngine, hostId, action, args });
-      if (!parentSessionId) {
-        sendJson(403, { ok: false, error: '无法确认当前工具调用所属的活跃父会话，已拒绝执行。' });
-        return;
-      }
-      if (auth.boundHostId) {
-        const resolvedAgent = this.ctx?.agents?.get?.(parentSessionId);
-        const route = resolvedAgent
-          ? this.resolveRouteForSession(parentSessionId, resolvedAgent.session?.header?.cwd || '')
-          : null;
-        if (route && (!route.ok || route.hostId !== auth.boundHostId)) {
-          sendJson(403, { ok: false, error: 'Host token cannot target session on another host' });
-          return;
-        }
-      }
-    }
-
-    if (!this.getEnabledMcpTools().includes(tool)) {
-      sendJson(403, { ok: false, error: `Bridge tool unavailable: ${action}` });
-      return;
-    }
-    try {
-      let result;
-      if (action === 'dsh_list_targets') {
-        result = await this.listTargets(parentSessionId);
-      } else if (action === 'dsh_spawn_subagent') {
-        result = await this.spawnSubagent(parentSessionId, args);
-      } else if (action === 'dsh_wait_subagent') {
-        result = await this.waitSubagents(parentSessionId, args);
-      } else if (action === 'dsh_send_subagent_message') {
-        result = await this.sendSubagentMessage(parentSessionId, args);
-      } else if (action === 'dsh_list_subagents') {
-        result = this.listSubagents(parentSessionId);
-      } else if (action === 'dsh_schedule') {
-        result = await this.automation.handleScheduleTool(parentSessionId, args, { signal: rpcAbort.signal });
-      } else if (action === 'dsh_job') {
-        result = await this.automation.handleJobTool(parentSessionId, args, { signal: rpcAbort.signal });
-      } else {
-        sendJson(400, { ok: false, error: `Unknown bridge action: ${action}` });
-        return;
-      }
-      sendJson(200, result);
-    } catch (err) {
-      sendJson(200, { ok: false, error: err?.message || String(err) });
-    }
+  _handleHttpRequest(req, res) {
+    return handleBridgeHttpRequest(this, req, res);
   }
 
   _getCtxService(name) {
@@ -1628,230 +720,111 @@ export class SubagentBridge {
   }
 
   _buildAvailableHostsList(currentHostId, { spawnAvailable, codexEnabled, agEnabled, hasNativeModels }) {
-    const hosts = typeof this.store?.getHosts === 'function' ? this.store.getHosts() : [this.store.getLocalHost()].filter(Boolean);
-    const allMounts = typeof this.store?.getMounts === 'function' ? this.store.getMounts() : [];
-    return hosts.map((h) => {
-      const mounts = allMounts
-        .filter((m) => m.hostId === h.id)
-        .map((m) => ({
-          mountId: m.id,
-          title: m.title,
-          remotePath: m.remotePath,
-        }));
-      return {
-        hostId: h.id,
-        hostName: h.name || h.id,
-        type: h.type || 'local',
-        ...(h.sshTarget ? { sshTarget: h.sshTarget } : {}),
-        isCurrent: h.id === currentHostId,
-        engines: {
-          codex: Boolean(spawnAvailable && codexEnabled && this.authManager?.isAuthorizedForRun?.(h, 'codex')),
-          antigravity: Boolean(spawnAvailable && agEnabled && this.authManager?.isAuthorizedForRun?.(h, 'antigravity')),
-          dsh: Boolean(spawnAvailable && h.type === 'local' && hasNativeModels),
-        },
-        mounts,
-      };
+    return buildAvailableHostsList({
+      currentHostId,
+      store: this.store,
+      authManager: this.authManager,
+      spawnAvailable,
+      codexEnabled,
+      agEnabled,
+      hasNativeModels,
     });
   }
 
   _resolveSpawnRoute(parentRoute, args = {}) {
-    const rawWorkspace = String(args.workspace || args.mount || '').trim();
-    const rawHost = String(args.host || args.hostId || '').trim();
-    const rawCwd = String(args.cwd || '').trim();
+    return resolveSpawnRoute({
+      parentRoute,
+      args,
+      store: this.store,
+      mountManager: this.mountManager,
+      workspaceRegistry: this._getCtxService('workspaceRegistry') ?? this.mountManager?.workspaceRegistry,
+    });
+  }
 
-    if (!rawWorkspace && !rawHost && !rawCwd) {
-      return { ...parentRoute, isOverride: false, isCrossHost: false };
+  _formatNativeTargetTag(picked) {
+    if (!picked) return 'DSH';
+    const provider = String(picked.provider || '').trim();
+    const id = String(picked.id || '').trim();
+    if (/deepseek/i.test(provider) || /^deepseek/i.test(id)) {
+      return 'DeepSeek';
     }
-
-    const hosts = typeof this.store?.getHosts === 'function' ? this.store.getHosts() : [this.store.getLocalHost()].filter(Boolean);
-    const mounts = typeof this.store?.getMounts === 'function' ? this.store.getMounts() : [];
-
-    const findMount = (query) => {
-      const q = String(query || '').trim();
-      if (!q) return null;
-      const ql = q.toLowerCase();
-      return (
-        mounts.find((m) => String(m.id || '').toLowerCase() === ql) ||
-        mounts.find((m) => String(m.title || '').trim().toLowerCase() === ql) ||
-        mounts.find((m) => String(m.remotePath || '').trim() === q) ||
-        mounts.find((m) => String(m.title || '').toLowerCase().includes(ql)) ||
-        null
-      );
-    };
-
-    const findHost = (query) => {
-      const q = String(query || '').trim();
-      if (!q) return null;
-      const ql = q.toLowerCase();
-      if (ql === 'local' || ql === '本机') {
-        return this.store.getLocalHost();
+    const name = String(picked.name || '').trim();
+    if (name) return name;
+    const llm = this._getCtxService('llm');
+    try {
+      const providers = typeof llm?.listProviders === 'function' ? llm.listProviders() || [] : [];
+      const info = providers.find((p) => (typeof p === 'string' ? p : p?.id) === provider);
+      if (info && typeof info === 'object' && typeof info.name === 'string' && info.name.trim()) {
+        return info.name.trim();
       }
-      return (
-        hosts.find((h) => String(h.id || '').toLowerCase() === ql) ||
-        hosts.find((h) => String(h.name || '').trim().toLowerCase() === ql) ||
-        hosts.find((h) => String(h.sshTarget || '').trim().toLowerCase() === ql) ||
-        hosts.find((h) => String(h.name || '').toLowerCase().includes(ql)) ||
-        null
-      );
-    };
+    } catch {}
+    return id || provider || 'DSH';
+  }
 
-    let matchedMount = null;
-    let targetHost = null;
-
-    if (rawWorkspace) {
-      const wl = rawWorkspace.toLowerCase();
-      if (wl === 'local' || wl === '本机') {
-        targetHost = this.store.getLocalHost();
-      } else {
-        matchedMount = findMount(rawWorkspace);
-        if (matchedMount) {
-          targetHost = this.store.getHost(matchedMount.hostId);
-        } else {
-          // Allow passing a host name/id in `workspace` as a convenience
-          targetHost = findHost(rawWorkspace);
-        }
-      }
-      if (!targetHost) {
-        const available = [
-          ...mounts.map((m) => `${m.title} (${m.id})`),
-          ...hosts.map((h) => `${h.name} (${h.id})`),
-        ];
-        throw new Error(
-          `未找到目标工作区或主机「${rawWorkspace}」。可用选项：${available.length > 0 ? available.join('、') : 'local'}`
-        );
+  _resolveNativeModelPolicy(nativeModels, { ignoreAllowed = false } = {}) {
+    const ext = this._getExternalProviders();
+    const selSvc = this._getCtxService('subagentModelSelection');
+    let allowedRoutes;
+    let settingsError = '';
+    if (!ignoreAllowed && typeof selSvc?.allowedRoutes === 'function') {
+      try {
+        allowedRoutes = selSvc.allowedRoutes();
+      } catch (err) {
+        settingsError = err?.message || String(err);
+        allowedRoutes = [];
       }
     }
-
-    if (rawHost) {
-      const byHost = findHost(rawHost);
-      if (!byHost) {
-        const available = hosts.map((h) => `${h.name} (${h.id})`);
-        throw new Error(`未找到目标主机「${rawHost}」。已配置主机：${available.join('、')}`);
-      }
-      if (targetHost && targetHost.id !== byHost.id) {
-        throw new Error(`参数冲突：workspace「${rawWorkspace}」属于主机「${targetHost.name}」，但 host 指定了「${byHost.name}」。`);
-      }
-      targetHost = byHost;
+    let defaultRoute;
+    if (typeof selSvc?.defaultRoute === 'function') {
+      try {
+        defaultRoute = selSvc.defaultRoute();
+      } catch {}
     }
 
-    // If only `cwd` was supplied without host/workspace, inspect if it matches a remote mount or local/parent host
-    if (!targetHost && rawCwd) {
-      const mountHit = mounts.find(
-        (m) => rawCwd === m.remotePath || rawCwd.startsWith(`${String(m.remotePath || '').replace(/\/+$/, '')}/`)
-      );
-      if (mountHit) {
-        matchedMount = mountHit;
-        targetHost = this.store.getHost(mountHit.hostId);
-      } else if (parentRoute.isRemote && rawCwd.startsWith('/')) {
-        targetHost = parentRoute.host;
-        matchedMount = parentRoute.mount || null;
-      } else if (parentRoute.isRemote && !/^[a-zA-Z]:[\\/]/.test(rawCwd)) {
-        targetHost = parentRoute.host;
-        matchedMount = parentRoute.mount || null;
-      } else {
-        const localResolved = this.mountManager.resolveRouteForCwd(rawCwd);
-        if (!localResolved.ok) {
-          throw new Error(localResolved.reason);
-        }
-        const isCross = localResolved.hostId !== parentRoute.hostId || localResolved.cwd !== parentRoute.cwd;
-        return { ...localResolved, isOverride: isCross, isCrossHost: localResolved.hostId !== parentRoute.hostId };
+    let restricted = Array.isArray(allowedRoutes);
+    let pool = restricted
+      ? nativeModels.filter((m) => allowedRoutes.some((r) => r?.provider === m.provider && r?.model === m.id))
+      : nativeModels;
+
+    let defaultPicked = null;
+    if (defaultRoute?.provider && defaultRoute?.model && !ext.has(defaultRoute.provider)) {
+      defaultPicked = pool.find((m) => m.provider === defaultRoute.provider && m.id === defaultRoute.model) || null;
+      // When DSH model selection is OFF (`allowedRoutes() === undefined`) but a default subagent route
+      // is explicitly pinned, enforce that pinned default so callers cannot override it arbitrarily.
+      if (!ignoreAllowed && !restricted && defaultPicked) {
+        restricted = true;
+        pool = [defaultPicked];
       }
     }
-
-    if (!targetHost) {
-      return { ...parentRoute, isOverride: false, isCrossHost: false };
-    }
-
-    // Remote SSH host target
-    if (targetHost.type === 'ssh') {
-      if (!matchedMount) {
-        const hostMounts = mounts.filter((m) => m.hostId === targetHost.id);
-        if (hostMounts.length > 0) {
-          matchedMount = hostMounts[0];
-        }
-      }
-
-      let effectiveCwd = '';
-      if (rawCwd) {
-        if (rawCwd.startsWith('/')) {
-          effectiveCwd = path.posix.normalize(rawCwd);
-        } else if (matchedMount?.remotePath) {
-          effectiveCwd = path.posix.resolve(matchedMount.remotePath, rawCwd);
-        } else if (parentRoute.hostId === targetHost.id && parentRoute.cwd) {
-          effectiveCwd = path.posix.resolve(parentRoute.cwd, rawCwd);
-        } else {
-          throw new Error(
-            `远端主机「${targetHost.name}」尚未挂载远端目录，无法解析相对路径「${rawCwd}」；请传入绝对路径（如 /home/user/project）或先在「设置 → 外部 Agent」挂载目录。`
-          );
-        }
-      } else if (matchedMount?.remotePath) {
-        effectiveCwd = matchedMount.remotePath;
-      } else if (parentRoute.hostId === targetHost.id && parentRoute.cwd) {
-        effectiveCwd = parentRoute.cwd;
-      } else {
-        throw new Error(
-          `远端主机「${targetHost.name}」尚未挂载任何远端目录，请先在「设置 → 外部 Agent」挂载目录，或在调用时传入绝对路径 cwd。`
-        );
-      }
-
-      const isCrossHost = targetHost.id !== parentRoute.hostId;
-      const isOverride = isCrossHost || effectiveCwd !== parentRoute.cwd;
-      return {
-        ok: true,
-        isRemote: true,
-        isOverride,
-        isCrossHost,
-        host: targetHost,
-        hostId: targetHost.id,
-        label: targetHost.name || targetHost.id,
-        mount: matchedMount || null,
-        cwd: effectiveCwd,
-      };
-    }
-
-    // Local host target
-    let localCwd = '';
-    if (rawCwd) {
-      const checked = this.mountManager.resolveRouteForCwd(rawCwd);
-      if (!checked.ok) {
-        throw new Error(checked.reason);
-      }
-      if (checked.isRemote) {
-        throw new Error(`目录「${rawCwd}」属于远端挂载锚点，而非本机目录。`);
-      }
-      localCwd = checked.cwd;
-    } else if (!parentRoute.isRemote && parentRoute.cwd) {
-      localCwd = parentRoute.cwd;
-    } else {
-      // Pick first non-anchor local DSH workspace if available, otherwise fall back to home dir
-      const wsReg = this.ctx?.get?.('workspaceRegistry') ?? this.mountManager?.workspaceRegistry;
-      const wsList = typeof wsReg?.list === 'function' ? wsReg.list() : [];
-      for (const ws of wsList) {
-        if (!ws?.path) continue;
-        const r = this.mountManager.resolveRouteForCwd(ws.path);
-        if (r.ok && !r.isRemote) {
-          localCwd = r.cwd;
-          break;
-        }
-      }
-      if (!localCwd) {
-        localCwd = os.homedir();
+    if (!defaultPicked && !restricted) {
+      const defSel = this._getCtxService('agentDefaultModel')?.currentSelection?.();
+      if (defSel?.provider && !ext.has(defSel.provider)) {
+        defaultPicked = pool.find((m) => m.provider === defSel.provider && m.id === defSel.model) || null;
       }
     }
+    if (!defaultPicked && pool.length > 0) {
+      defaultPicked = restricted
+        ? pool[0]
+        : (pool.find((m) => /deepseek-chat/i.test(m.id))
+          || pool.find((m) => /deepseek/i.test(m.provider))
+          || pool[0]);
+    }
 
-    const isCrossHost = targetHost.id !== parentRoute.hostId;
-    const isOverride = isCrossHost || localCwd !== parentRoute.cwd;
-    return {
-      ok: true,
-      isRemote: false,
-      isOverride,
-      isCrossHost,
-      host: targetHost,
-      hostId: targetHost.id,
-      label: targetHost.name || 'Local',
-      mount: null,
-      cwd: localCwd,
-    };
+    return { pool, restricted, defaultPicked, settingsError };
+  }
+
+  _matchNativeModel(pool, reqModel, { exactOnly = false } = {}) {
+    const req = String(reqModel || '').trim().toLowerCase();
+    if (!req) return null;
+    const exact = pool.find((m) => String(m.id || '').toLowerCase() === req)
+      || pool.find((m) => `${String(m.provider || '').toLowerCase()}/${String(m.id || '').toLowerCase()}` === req)
+      || pool.find((m) => String(m.name || '').toLowerCase() === req)
+      || null;
+    if (exact || exactOnly) return exact;
+    return pool.find((m) => String(m.id || '').toLowerCase().includes(req))
+      || pool.find((m) => String(m.name || '').toLowerCase().includes(req))
+      || pool.find((m) => String(m.provider || '').toLowerCase().includes(req))
+      || null;
   }
 
   async listTargets(parentSessionId) {
@@ -1864,8 +837,14 @@ export class SubagentBridge {
     const host = route.ok ? route.host : this.store.getLocalHost();
     const { extId, standard, defaultStandard } = await this._listStandardPresets();
     const nativeModels = await this._listNativeDshModels();
+    const nativePolicy = this._resolveNativeModelPolicy(nativeModels);
     const subagentsSvc = this._getSubagentsService();
-    const spawnAvailable = Boolean(subagentsSvc && subagentsSvc.getProvider?.('spawn'));
+    const configuredMaxDepth = this._resolveConfiguredMaxDepth(subagentsSvc);
+    const depthBlocked = this._isAtMaxDelegationDepth(parent, parentSessionId);
+    const spawnAvailable = Boolean(subagentsSvc && subagentsSvc.getProvider?.('spawn')) && !depthBlocked;
+    const spawnUnavailableReason = depthBlocked
+      ? `Delegation depth limit reached (maxDepth=${configuredMaxDepth})`
+      : 'DSH ctx.subagents spawn provider unavailable';
 
     const targets = [];
 
@@ -1876,7 +855,7 @@ export class SubagentBridge {
       target: 'codex',
       available: spawnAvailable && codexEnabled && codexAuthed,
       reason: !spawnAvailable
-        ? 'DSH ctx.subagents spawn provider unavailable'
+        ? spawnUnavailableReason
         : !codexEnabled
           ? 'Codex engine disabled in settings'
           : !codexAuthed
@@ -1889,21 +868,28 @@ export class SubagentBridge {
       models: codexEnabled ? ((this.codex?.getVisibleCatalog?.() || this.codex?.getGroupedCatalog?.()) || []).map((m) => m.id) : [],
     });
 
-    // 2. DSH native (DeepSeek / standard DSH presets)
+    // 2. DSH native (DeepSeek / configured DSH providers, respecting subagentModelSelection)
     targets.push({
       target: 'dsh',
-      available: spawnAvailable && nativeModels.length > 0,
+      available: spawnAvailable && nativePolicy.pool.length > 0 && !nativePolicy.settingsError,
       reason: !spawnAvailable
-        ? 'DSH ctx.subagents spawn provider unavailable'
-        : nativeModels.length === 0
-          ? 'No DSH native LLM models (e.g. DeepSeek) currently configured'
-          : 'ready',
+        ? spawnUnavailableReason
+        : nativePolicy.settingsError
+          ? nativePolicy.settingsError
+          : nativePolicy.pool.length === 0
+            ? (nativePolicy.restricted
+                ? 'No allowed DSH native models match subagentModelSelection settings'
+                : 'No DSH native LLM models (e.g. DeepSeek) currently configured')
+            : 'ready',
       hostExecution: route.isRemote
         ? 'local DSH host (NOTE: parent workspace is a remote SSH mount, so DSH native tools cannot read remote SSH files directly — use target="dsh" for text analysis, summarization, translation, or second opinions; use target="codex" or target="antigravity" for remote files/commands!)'
         : `local (${route.cwd || 'workspace'}) with full native DSH tools`,
       defaultPreset: defaultStandard?.id || null,
+      defaultModel: nativePolicy.defaultPicked
+        ? { provider: nativePolicy.defaultPicked.provider, model: nativePolicy.defaultPicked.id, name: nativePolicy.defaultPicked.name || nativePolicy.defaultPicked.id }
+        : null,
       presets: standard.map((p) => ({ id: p.id, name: p.name || p.id })),
-      models: nativeModels.map((m) => ({ provider: m.provider, model: m.id, name: m.name || m.id })),
+      models: nativePolicy.pool.map((m) => ({ provider: m.provider, model: m.id, name: m.name || m.id })),
     });
 
     // 3. Antigravity
@@ -1913,7 +899,7 @@ export class SubagentBridge {
       target: 'antigravity',
       available: spawnAvailable && agEnabled && agAuthed,
       reason: !spawnAvailable
-        ? 'DSH ctx.subagents spawn provider unavailable'
+        ? spawnUnavailableReason
         : !agEnabled
           ? 'Antigravity engine disabled in settings'
           : !agAuthed
@@ -1930,7 +916,7 @@ export class SubagentBridge {
       spawnAvailable,
       codexEnabled,
       agEnabled,
-      hasNativeModels: nativeModels.length > 0,
+      hasNativeModels: nativePolicy.pool.length > 0 && !nativePolicy.settingsError,
     });
     const hasOtherHost = availableHosts.some((h) => !h.isCurrent);
 
@@ -1954,7 +940,7 @@ export class SubagentBridge {
     };
   }
 
-  async _resolveTargetSpec(target, args, route) {
+  async _resolveTargetSpec(target, args, route, { ignoreAllowed = false } = {}) {
     const { extId, standard, defaultStandard } = await this._listStandardPresets();
     const host = route.host;
 
@@ -1972,6 +958,7 @@ export class SubagentBridge {
       );
       return {
         agentPreset: extId,
+        displayTag: 'Codex',
         agentOptions: {
           provider: 'codex',
           model: sel.model,
@@ -1998,6 +985,7 @@ export class SubagentBridge {
       }
       return {
         agentPreset: extId,
+        displayTag: 'Antigravity',
         agentOptions: {
           provider: 'antigravity',
           model: resolvedModel,
@@ -2006,30 +994,31 @@ export class SubagentBridge {
       };
     }
 
-    // target === 'dsh' (DSH native standard preset, e.g. DeepSeek)
+    // target === 'dsh' (DSH native standard preset, respecting subagentModelSelection)
     const nativeModels = await this._listNativeDshModels();
     if (nativeModels.length === 0) {
       throw new Error('当前 DSH 中未发现可用的原生模型（如 DeepSeek），请先在 DSH「账号与余额 / 模型」中完成登录或配置。');
     }
 
-    const reqModel = typeof args.model === 'string' ? args.model.trim().toLowerCase() : '';
+    const policy = this._resolveNativeModelPolicy(nativeModels, { ignoreAllowed });
+    if (policy.settingsError) {
+      throw new Error(`DSH 子模型设置无效：${policy.settingsError}`);
+    }
+    if (policy.pool.length === 0) {
+      throw new Error('当前 DSH 子模型白名单（subagentModelSelection）中没有可用的原生模型，请在 DSH 子智能体设置中检查允许的模型列表。');
+    }
+
+    const reqModel = typeof args.model === 'string' ? args.model.trim() : '';
     let picked = null;
     if (reqModel) {
-      picked = nativeModels.find((m) => String(m.id || '').toLowerCase() === reqModel)
-        || nativeModels.find((m) => String(m.id || '').toLowerCase().includes(reqModel))
-        || nativeModels.find((m) => String(m.provider || '').toLowerCase().includes(reqModel));
-    }
-    if (!picked) {
-      // Respect DSH agent-default-model if it's already a non-external model
-      const defSel = this.ctx?.get?.('agentDefaultModel')?.currentSelection?.();
-      if (defSel?.provider && !this._getExternalProviders().has(defSel.provider)) {
-        picked = nativeModels.find((m) => m.provider === defSel.provider && m.id === defSel.model) || null;
+      picked = this._matchNativeModel(policy.pool, reqModel, { exactOnly: policy.restricted });
+      if (!picked && policy.restricted) {
+        const allowedList = policy.pool.map((m) => `${m.provider}/${m.id}`).join(', ');
+        throw new Error(`模型「${reqModel}」不在 DSH 子智能体允许的模型列表中（允许：${allowedList}）。`);
       }
     }
     if (!picked) {
-      picked = nativeModels.find((m) => /deepseek-chat/i.test(m.id))
-        || nativeModels.find((m) => /deepseek/i.test(m.provider))
-        || nativeModels[0];
+      picked = policy.defaultPicked || policy.pool[0];
     }
 
     const reqPreset = typeof args.preset === 'string' ? args.preset.trim() : '';
@@ -2045,6 +1034,7 @@ export class SubagentBridge {
 
     return {
       agentPreset,
+      displayTag: this._formatNativeTargetTag(picked),
       agentOptions: {
         provider: picked.provider,
         model: picked.id,
@@ -2096,23 +1086,22 @@ export class SubagentBridge {
       );
     }
 
-    const { agentPreset, agentOptions } = await this._resolveTargetSpec(target, args, route);
+    if (this.isBtwChild(parentSessionId)) {
+      throw new Error('旁问会话不允许继续创建子对话。');
+    }
+    const maxDepth = this._resolveConfiguredMaxDepth(subagentsSvc);
+    if (this._isAtMaxDelegationDepth(parent, parentSessionId)) {
+      throw new Error(`当前子对话委派深度已达上限（maxDepth=${maxDepth}），无法继续创建子对话。`);
+    }
+
+    const { agentPreset, agentOptions, displayTag } = await this._resolveTargetSpec(target, args, route);
     const hostBadge = route.isCrossHost ? (route.label || route.hostId) : '';
-    const label = makeSubagentLabel(target, args.label, prompt, hostBadge);
+    const label = makeSubagentLabel(target, args.label, prompt, hostBadge, displayTag);
     const cleanName = sanitizeSubagentName(args.name);
     const childId = crypto.randomUUID();
     const ac = new AbortController();
 
-    const routeOverrideEntry = route.isOverride
-      ? {
-          hostId: route.hostId,
-          mountId: route.mount?.id || null,
-          cwd: route.cwd,
-          label: route.label || route.hostId,
-          mountTitle: route.mount?.title || '',
-          isRemote: Boolean(route.isRemote),
-        }
-      : null;
+    const routeOverrideEntry = buildRouteOverrideEntry(route);
 
     this.managedChildIds.add(childId);
     this.childLabels.set(childId, label);
@@ -2122,7 +1111,6 @@ export class SubagentBridge {
 
     const shouldWait = args.wait === true;
     const delivery = shouldWait ? 'caller' : 'parent';
-    const maxDepth = Math.max(1, Number(subagentsSvc.resolveMaxDepth?.() ?? 1));
     const localCwdOverride = route.isOverride && !route.isRemote && route.cwd ? route.cwd : '';
     const childPromptText = route.isCrossHost && route.isRemote
       ? `[Execution context: your shell and file tools are already running directly on host "${route.label || route.hostId}" in "${route.cwd || '/'}". Run commands and access files directly there; do not run ssh to "${route.label || route.hostId}".]\n\n${prompt}`
@@ -2151,7 +1139,7 @@ export class SubagentBridge {
         parent,
         ...(agentPreset ? { agentPreset } : {}),
         agentOptions,
-        maxDepth,
+        ...(maxDepth !== undefined ? { maxDepth } : {}),
         delivery,
         signal: ac.signal,
       });
@@ -2628,7 +1616,7 @@ export class SubagentBridge {
   }
 
   /**
-   * Spawn a fresh read-only native DSH `[BTW]` child session under `parentSessionId`.
+   * Spawn a fresh native DSH `[BTW]` child session under `parentSessionId`.
    * Returns immediately once the activation starts so the main chat is never blocked
    * while the `[BTW]` node streams live in DSH's right sidebar `subagentchat` tab and
    * appears in `dsh-better-sidebar`'s `任务管理` tree graph.
@@ -2722,35 +1710,30 @@ export class SubagentBridge {
       );
     }
 
-    const { agentPreset, agentOptions } = await this._resolveTargetSpec(
+    const { agentPreset, agentOptions, displayTag } = await this._resolveTargetSpec(
       resolvedTarget,
       { model: resolvedModel, reasoning_effort: resolvedEffort },
-      route
+      route,
+      { ignoreAllowed: true }
     );
 
     const parentSnap = buildParentContextSnapshot(parent, { maxChars: 14000, startIndex: 0 });
     const hostBadge = route.isCrossHost ? (route.label || route.hostId) : '';
+    const btwTargetTag = resolvedTarget === 'antigravity' ? 'Gemini' : displayTag;
     const label = makeBtwLabel({
       target: resolvedTarget,
       explicitTarget: Boolean(explicitTarget),
       question: cleanQuestion,
       hostBadge,
+      targetTag: btwTargetTag,
     });
     const childId = crypto.randomUUID();
     const ac = new AbortController();
     const subagentsSvc = this._getSubagentsService();
-    const maxDepth = Math.max(1, Number(subagentsSvc.resolveMaxDepth?.() ?? 1));
+    const configuredMaxDepth = this._resolveConfiguredMaxDepth(subagentsSvc);
+    const maxDepth = configuredMaxDepth === undefined ? undefined : Math.max(1, configuredMaxDepth);
 
-    const routeOverrideEntry = route.isOverride
-      ? {
-          hostId: route.hostId,
-          mountId: route.mount?.id || null,
-          cwd: route.cwd,
-          label: route.label || route.hostId,
-          mountTitle: route.mount?.title || '',
-          isRemote: Boolean(route.isRemote),
-        }
-      : null;
+    const routeOverrideEntry = buildRouteOverrideEntry(route);
 
     const btwMeta = {
       childId,
@@ -2766,7 +1749,6 @@ export class SubagentBridge {
       isCrossHost: Boolean(route.isCrossHost),
       label,
       question: cleanQuestion,
-      readOnly: true,
       parentContextText: parentSnap.text,
       syncedParentMsgCount: parentSnap.totalTurns,
       injectedContext: false,
@@ -2893,48 +1875,13 @@ export class SubagentBridge {
     };
   }
 
-  async _readChildSessionTurns(childId) {
-    const cid = String(childId || '');
-    if (!cid) return { turns: [], header: null, running: false };
-
-    const liveAgent = this.ctx?.agents?.get?.(cid);
-    if (liveAgent) {
-      const turns = extractSessionTurns(liveAgent);
-      const running = liveAgent.status === 'running' || Boolean(liveAgent.running);
-      return { turns, header: liveAgent.session?.header || null, running };
-    }
-
-    const persistence = this._getCtxService('sessionPersistence');
-    if (persistence) {
-      try {
-        if (typeof persistence.inspect === 'function') {
-          const inspected = await persistence.inspect(cid);
-          if (inspected) {
-            return {
-              turns: extractSessionTurns(null, inspected.events),
-              header: inspected.header || null,
-              running: false,
-            };
-          }
-        } else if (typeof persistence.read === 'function') {
-          const inspected = await persistence.read(cid);
-          if (inspected) {
-            return {
-              turns: extractSessionTurns(null, inspected.events),
-              header: inspected.header || null,
-              running: false,
-            };
-          }
-        }
-      } catch {}
-    }
-
-    const rec = this.activations.get(cid);
-    return {
-      turns: [],
-      header: null,
-      running: rec?.status === 'running',
-    };
+  _readChildSessionTurns(childId) {
+    return readChildSessionTurns({
+      childId,
+      agents: this.ctx?.agents,
+      sessionPersistence: this._getCtxService('sessionPersistence'),
+      activations: this.activations,
+    });
   }
 
   async getBtwNodeInfo(childId) {
@@ -3110,15 +2057,6 @@ export class SubagentBridge {
     this.server = null;
     this.port = 0;
     this.listenPromise = null;
-    if (srv) {
-      await new Promise((resolve) => {
-        try {
-          srv.close(() => resolve());
-          srv.closeAllConnections?.();
-        } catch {
-          resolve();
-        }
-      });
-    }
+    await closeLoopbackServer(srv);
   }
 }

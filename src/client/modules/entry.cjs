@@ -58,7 +58,9 @@ function selectBridgeApproval(pending) {
 
 function BridgeApprovalCard({ matched, resolveText, renderFactorySlot }) {
   const { pending, item, intent } = matched;
-  const always = intent.always;
+  const remember = intent.remember && typeof intent.remember === 'object' && intent.remember.approve && intent.remember.reject
+    ? intent.remember
+    : null;
   const answer = (label) => pending.answer({ answers: [{ id: item.id, selected: [label] }] });
   const title = intent.display?.question
     ? resolveText(intent.display.question)
@@ -66,7 +68,9 @@ function BridgeApprovalCard({ matched, resolveText, renderFactorySlot }) {
   const description = item.detail !== undefined
     ? (intent.display?.detail ? resolveText(intent.display.detail) : item.detail)
     : undefined;
-  const allowLabel = intent.display?.approve
+  // When `remember` is shown, let DSH 0.3 ApprovalCard render its native localized Allow label
+  // instead of overriding with Allow-once while the Remember checkbox grants Always.
+  const allowLabel = !remember && intent.display?.approve
     ? resolveText(intent.display.approve)
     : undefined;
 
@@ -87,7 +91,14 @@ function BridgeApprovalCard({ matched, resolveText, renderFactorySlot }) {
     },
     onAllow: () => answer(intent.approve),
     onReject: () => answer(intent.reject),
-    ...(always !== undefined ? { onAlways: () => answer(always) } : {}),
+    ...(remember
+      ? {
+          remember: {
+            onAllow: () => answer(remember.approve),
+            onReject: () => answer(remember.reject),
+          },
+        }
+      : {}),
   });
 }
 
@@ -367,7 +378,6 @@ function apply(ctx) {
         const target = { parentSessionId, childSessionId: childId, mode };
         const workspace = ctx.get?.('uiWorkspace');
         if (typeof workspace?.openSession === 'function') workspace.openSession(target);
-        else sessionsSvc?.openSubagent?.(target);
       } catch {}
     };
     const isReady = () => {
@@ -383,7 +393,7 @@ function apply(ctx) {
       }
     };
     const refresh = () => {
-      try { sessionsSvc?.refreshSubagents?.(parentSessionId)?.catch?.(() => {}); } catch {}
+      try { sessionsSvc?.refresh?.()?.catch?.(() => {}); } catch {}
       try { sessionsSvc?.refreshProjections?.(childId)?.catch?.(() => {}); } catch {}
       try { sessionsSvc?.refreshProjections?.(parentSessionId)?.catch?.(() => {}); } catch {}
     };

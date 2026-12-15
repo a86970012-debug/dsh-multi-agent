@@ -5,6 +5,36 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+### 中文
+
+#### DSH 0.3 适配
+- **支持 DSH `0.3.0-rc.1+` 与 Node 24+**：版本要求更新为 `engines.dsh >=0.3.0-rc.1 <0.4.0` 与 `engines.node ^24.22.3 || >=26.13.1`。
+- **修复外部引擎工具轨迹写入**：优先从 `@deepseek-ai/dsh-session-store` 解析 `appendPluginRecord`，恢复外部引擎调用在折叠抽屉中的结构化工具行与变更卡片。
+- **对齐官方子代理模型、委派深度与工具按域注册**：原生子任务遵守 `subagentModelSelection` 的允许列表与默认模型，非 DeepSeek 供应商不再误标为 `[DeepSeek]`；`maxDepth = 0` 时禁止委派（用户主动发起的 `/btw` 不受阻）；改用 `ctx.tools.include()` 按会话范围暴露 `dsh_*` 工具，关闭跨引擎子对话或达到最大深度时不再向原生模型注入工具定义或系统提示词。
+- **跟进 DSH 0.3 会话、审批与前端 API 变更**：审批卡改用 `remember` 回调以适配新版「记住选择」勾选框；会话与历史读取改用 `session.deriveMessages()`、`session.snapshotEvents()` 与 `sessionPersistence.open/stat`；前端移除已废弃的 `sessions.refreshSubagents`/`openSubagent` 调用；更新 `/btw` 命令提示，去掉过时的只读说明。
+
+#### 旁问分支的读写
+- **`/btw` 旁问沿用主对话的权限，不再固定只读**：旁问建立时接续主对话当时的权限预设，之后是它自己的，可以在旁问标签页里改。主对话是完全权限时，旁问直接读写，不出审批卡。DSH 不允许子会话自己弹卡，所以旁问需要审批时卡片弹在主对话里，命令、文件变更、向用户提问都是这样；卡片上写明来自哪条旁问。主对话的计划模式不传给旁问。
+- **旁问转为独立会话后，权限跟着原对话走**：从 `/btw` 分支转出的独立会话用的是原主对话的权限预设；原对话没加载或它的预设无法对应时，用 Profile 的默认预设。
+
+#### 主机额度
+- **Antigravity 报 429 后能记下主机的额度冷却了**：之前回调里引用了一个未声明的变量，报错被吞掉，冷却状态没有写入。
+
+### English
+
+#### DSH 0.3 Compatibility
+- **Support DSH `0.3.0-rc.1+` and Node 24+**: updated `engines.dsh` to `>=0.3.0-rc.1 <0.4.0` and `engines.node` to `^24.22.3 || >=26.13.1`.
+- **Restore structured tool rows for external engines**: resolve `appendPluginRecord` from `@deepseek-ai/dsh-session-store` first so external tool trajectories and changed-files cards render as structured rows instead of falling back to plain thinking text.
+- **Honor official subagent model policy, delegation depth, and scoped tools**: native subagents now follow `subagentModelSelection` allowed routes and default route and display the actual model/provider tag instead of hardcoding `[DeepSeek]`; `maxDepth = 0` blocks model delegation while keeping user-initiated `/btw` usable; native `dsh_*` tools now register via `ctx.tools.include()` so disabling cross-engine subagents or hitting `maxDepth` removes both tool definitions and prompt guidance cleanly.
+- **Adapt to DSH 0.3 session, approval, and client API changes**: migrated approval cards from `onAlways` to `remember`, moved session reads to `session.deriveMessages()` / `session.snapshotEvents()` and `sessionPersistence.open/stat`, removed deprecated client `sessions.refreshSubagents`/`openSubagent` calls, and updated `/btw` command text to reflect inherited permissions.
+
+#### Side Thread Access
+- **`/btw` side questions take the main conversation's permissions instead of a fixed read-only mode**: when a side question opens, it takes the main conversation's permission preset at that moment; afterwards the mode is its own and can be changed from its tab. Under full access the side question reads and writes directly, with no approval card. DSH does not let a child session raise a card itself, so a side question's approvals appear in the main conversation: commands, file changes, and user questions alike. Each card names the side thread it came from. Plan mode is not carried over.
+- **A side thread promoted to a standalone session keeps the origin conversation's permissions**: the session forked from a `/btw` branch takes the preset of the conversation the branch was opened from, or the profile default when that conversation is not loaded or is on a custom preset.
+
+#### Host Quotas
+- **Antigravity quota cooldowns are recorded after a 429**: the callback referenced an undeclared variable and the error was swallowed, so the cooldown was never written.
+
 ## [0.1.2] - 2026-12-03
 
 ### 中文

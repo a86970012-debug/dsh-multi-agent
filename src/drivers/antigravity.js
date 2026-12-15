@@ -1,14 +1,41 @@
 import os from 'node:os';
-import { createHash } from 'node:crypto';
 import { createFileLinkStreamFilter } from '../file-links.js';
 import { AcpProcessClient, DEFAULT_ANTIGRAVITY_MODELS } from './acp-client.js';
+import { ENGINE_CAPABILITIES } from './capabilities.js';
+import {
+  AsyncQueue,
+  buildAgentTranscriptSnapshot,
+  btwParentAgent,
+  createContextWindowReporter,
+  disposeAllDriverHosts,
+  disposeDriverHost,
+  ensureDriverIdleSweeper,
+  extractCommittedUserTurnHashes,
+  extractLatestUserPrompt,
+  extractPriorMessagesTranscript,
+  extractPriorUserTurnHashes,
+  extractPurposeTitle,
+  filterVisibleCatalog,
+  flushPendingHostDispose,
+  getDriverRuntimeStatus,
+  hasActiveTurnsForHost,
+  isConversationRewound,
+  pickDefaultModelSelection,
+  readDriverLifecycleConfig,
+  recordLearnedContextWindow,
+  resolveDriverRoute,
+  startHostClient,
+  sweepIdleDriverHosts,
+  toNonNegInt,
+  touchDriverActivity,
+  uncachedPromptTokens,
+} from './driver-runtime.js';
 import {
   isAutoApprovePermission,
   isFailClosedNoPrompt,
   isFullAccessPermission,
   resolveAcpModeForAgent,
 } from '../permission-bridge.js';
-import { startHostClient } from '../subagent-bridge.js';
 import { MCP_TOOLS } from '../mcp-tools.js';
 import { prepareMainChatAttachments } from '../attachments-bridge.js';
 import {
@@ -171,7 +198,7 @@ const BUILTIN_ACP_SLASH_COMMANDS = [
 /**
  * Prevent `agy acp`'s prompt-wide slash-command scanner from injecting workflow
  * metadata (such as `<PLAN>` or `<SWARM>`) when `/plan` or other command names
- * appear inside a read-only `/btw` question or quoted conversation transcript.
+ * appear inside a `/btw` question or quoted conversation transcript.
  *
  * Inserts a zero-width space (`\u200B`) after `/` for known command tokens only,
  * leaving file paths (e.g. `/plan/notes.md`, `foo/plan`) untouched and staying
@@ -216,10 +243,17 @@ export function parseEffortFromModel(m) {
   return { baseId, effort, baseName };
 }
 
-export function toNonNegInt(value) {
-  const n = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
-}
+export {
+  toNonNegInt,
+  uncachedPromptTokens,
+  createContextWindowReporter,
+  extractCommittedUserTurnHashes,
+  extractPriorUserTurnHashes,
+  isConversationRewound,
+  extractLatestUserPrompt,
+  extractPriorMessagesTranscript,
+  extractPurposeTitle,
+};
 
 const AGY_TOS_403_RE =
   /\b(?:TOS_VIOLATION|ACCOUNT_SUSPENDED|VALIDATION_REQUIRED)\b|(?:(?:status|code|http|error)\s*[:=]?\s*403\b|\b403\b[^\n]{0,120}(?:forbidden|tos|violation|denied|suspended|policy|region|country|permission_denied))|\bPERMISSION_DENIED\b[^\n]{0,120}(?:403|tos|violation|account|region|policy|forbidden)/i;
@@ -259,34 +293,6 @@ export function classifyAntigravityError(err, stderrText = '') {
     };
   }
   return null;
-}
-
-export function createContextWindowReporter(session, resolvedModel, fallbackReasoningEffort) {
-  const { provider, id: selectedModel } = resolvedModel;
-  let previousContext;
-  try {
-    const context = session?.requestContext?.();
-    if (context?.provider === provider && context?.model === selectedModel) previousContext = context;
-  } catch {}
-  let reportedContextWindow = toNonNegInt(previousContext?.contextWindow ?? resolvedModel.context?.contextWindow);
-  const reasoningEffort = typeof fallbackReasoningEffort === 'string' ? fallbackReasoningEffort.trim() : '';
-  const requestContext = previousContext ?? (reasoningEffort ? { reasoningEffort } : undefined);
-  return (value, model) => {
-    const contextWindow = toNonNegInt(value);
-    if (!contextWindow || contextWindow === reportedContextWindow) return;
-    reportedContextWindow = contextWindow;
-    try {
-      session?.append?.('request/context', { ...requestContext, provider, model: model || selectedModel, contextWindow })?.catch?.(() => {});
-    } catch {}
-  };
-}
-
-export function uncachedPromptTokens(rawInput, cacheRead, cacheWrite, output, total, reasoning = 0) {
-  const cached = cacheRead + cacheWrite;
-  // Some providers report input separately from cache reads and writes.
-  const sum = rawInput + cached + output;
-  if (total > 0 && (total === sum || (reasoning > 0 && total === sum + reasoning))) return rawInput;
-  return Math.max(0, rawInput - cached);
 }
 
 export function inferAntigravityContextWindow(modelId, explicitWindow = null) {
@@ -396,144 +402,6 @@ export function normalizeAntigravityTurnUsage({ aggUsage = null, latestUsageUpda
   };
 }
 
-const NON_USER_TURN_SOURCES = new Set([
-  'subagent-settled', 'schedule', 'tool-jobs', 'webhook', 'agent-instructions', 'system', 'plugin',
-  'runtime-context', 'compact-checkpoint',
-]);
-const MAX_SYNCED_TURN_HASHES = 64;
-
-function isRealUserTurn(message) {
-  const kind = String(message?.source?.kind || '');
-  return message?.role === 'user' && !NON_USER_TURN_SOURCES.has(kind) && !kind.startsWith('plugin:');
-}
-
-export function extractCommittedUserTurnHashes(messages = []) {
-  let count = 0;
-  const tailHashes = [];
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (!isRealUserTurn(message)) continue;
-    count++;
-    if (tailHashes.length === MAX_SYNCED_TURN_HASHES) continue;
-    const blocks = Array.isArray(message.content) ? message.content : [];
-    const text = (typeof message.content === 'string'
-      ? message.content
-      : blocks.filter((block) => block?.type === 'text').map((block) => block.text).join('\n')
-    ).replace(/\r\n?/g, '\n').trim();
-    let normalized = text;
-    if (!normalized) {
-      const attachments = blocks.filter((block) => block?.type === 'file' || block?.type === 'image');
-      const refs = !attachments.length && Array.isArray(message.attachments) ? message.attachments : attachments;
-      normalized = JSON.stringify(refs.map((block) => block?.attachment?.name || block?.name || block?.filename || ''));
-    }
-    tailHashes.push(createHash('sha256').update(normalized).digest('hex').slice(0, 12));
-  }
-  return { count, tailHashes: tailHashes.reverse() };
-}
-
-export function extractPriorUserTurnHashes(messages = []) {
-  return extractCommittedUserTurnHashes(isRealUserTurn(messages.at(-1)) ? messages.slice(0, -1) : messages);
-}
-
-export function isConversationRewound(recorded, currentPrior) {
-  if (!Array.isArray(recorded?.tailHashes) || !currentPrior) return false;
-  if (currentPrior.count < recorded.count) return true;
-  const recordedStart = recorded.count - recorded.tailHashes.length;
-  const currentStart = currentPrior.count - currentPrior.tailHashes.length;
-  for (let i = Math.max(recordedStart, currentStart); i < recorded.count; i++) {
-    if (recorded.tailHashes[i - recordedStart] !== currentPrior.tailHashes[i - currentStart]) return true;
-  }
-  return false;
-}
-
-export function extractLatestUserPrompt(messages = []) {
-  let lastAssistantIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === 'assistant') {
-      lastAssistantIdx = i;
-      break;
-    }
-  }
-  const trailing = messages.slice(lastAssistantIdx + 1);
-  const parts = [];
-  for (const m of trailing) {
-    if (m?.role !== 'user') continue;
-    const srcKind = String(m.source?.kind || '');
-    if (srcKind === 'runtime-context' || srcKind.startsWith('plugin:')) continue;
-    if (typeof m.content === 'string') {
-      if (m.content.trim()) parts.push(m.content);
-    } else if (Array.isArray(m.content)) {
-      for (const block of m.content) {
-        if (block?.type === 'text' && block.text) parts.push(block.text);
-        else if (block?.type === 'file' && block.attachment?.path) {
-          parts.push(`[Attached file: ${block.attachment.path}]`);
-        }
-      }
-    }
-  }
-  if (parts.length > 0) return parts.join('\n\n');
-
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    const srcKind = String(m?.source?.kind || '');
-    if (m?.role === 'user' && srcKind !== 'runtime-context' && !srcKind.startsWith('plugin:')) {
-      if (typeof m.content === 'string') return m.content;
-      if (Array.isArray(m.content)) {
-        const t = m.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n');
-        if (t) return t;
-      }
-    }
-  }
-  return '';
-}
-
-/**
- * Extract prior seeded conversation turns (before the latest user message) when
- * a forked/promoted standalone session runs its first turn on a fresh backend session.
- */
-export function extractPriorMessagesTranscript(messages = [], maxChars = 16000) {
-  if (!Array.isArray(messages) || messages.length === 0) return '';
-  let lastAssistantIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === 'assistant') {
-      lastAssistantIdx = i;
-      break;
-    }
-  }
-  if (lastAssistantIdx < 0) return '';
-
-  const prior = messages.slice(0, lastAssistantIdx + 1);
-  const entries = [];
-  for (const m of prior) {
-    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
-    const srcKind = String(m.source?.kind || '');
-    if (srcKind === 'runtime-context' || srcKind.startsWith('plugin:')) continue;
-    let txt = '';
-    if (typeof m.content === 'string') {
-      txt = m.content;
-    } else if (Array.isArray(m.content)) {
-      txt = m.content
-        .filter((b) => b?.type === 'text' && b.text)
-        .map((b) => b.text)
-        .join('\n');
-    }
-    txt = txt.trim();
-    if (!txt) continue;
-    entries.push(`[${m.role === 'user' ? 'User' : 'Assistant'}]\n${txt.slice(0, 2500)}`);
-  }
-  if (entries.length === 0) return '';
-
-  const picked = [];
-  let total = 0;
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const piece = entries[i];
-    if (total + piece.length > maxChars && picked.length > 0) break;
-    picked.unshift(piece);
-    total += piece.length + 2;
-  }
-  return picked.join('\n\n');
-}
-
 function truncateInline(text, maxLen = 200) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return '';
@@ -624,85 +492,6 @@ export function formatToolTrajectoryEntry(update) {
 
 export function formatToolApprovalDetail(toolCall) {
   return formatCompactAcpApprovalDetail(toolCall).en;
-}
-
-export function extractPurposeTitle(messages = [], fallback = 'Antigravity 对话') {
-  const unwrapJsonText = (raw) => {
-    const s = String(raw || '').trim();
-    if (!s || (s[0] !== '[' && s[0] !== '{')) return s;
-    try {
-      const parsed = JSON.parse(s);
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          const t = typeof item === 'string'
-            ? item
-            : (item?.text || item?.content || '');
-          if (typeof t === 'string' && t.trim()) return t.trim();
-        }
-      } else if (parsed && typeof parsed === 'object') {
-        const t = parsed.title || parsed.text || parsed.content || '';
-        if (typeof t === 'string' && t.trim()) return t.trim();
-      }
-    } catch {}
-    return s;
-  };
-
-  let title = '';
-  for (const m of messages) {
-    if (m?.role !== 'user') continue;
-    const txt =
-      typeof m.content === 'string'
-        ? m.content
-        : Array.isArray(m.content)
-          ? m.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
-          : '';
-    if (!txt) continue;
-    const lines = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const nonMeta = lines.filter((l) => !/^(Generate|Return|Output|Rules|Format|Title|System|<\/?)/i.test(l));
-    const rawCandidate = nonMeta[nonMeta.length - 1] || '';
-    const candidate = unwrapJsonText(rawCandidate).replace(/\s+/g, ' ').trim();
-    if (candidate && !/^Generate the session/i.test(candidate)) {
-      title = candidate.replace(/^["'`「『]+|["'`」』]+$/g, '').slice(0, 28);
-    }
-  }
-  return title || fallback;
-}
-
-class AsyncQueue {
-  constructor() {
-    this.items = [];
-    this.waiters = [];
-    this.done = false;
-  }
-  push(item) {
-    if (this.done) return;
-    if (this.waiters.length > 0) {
-      const resolve = this.waiters.shift();
-      resolve({ value: item, done: false });
-    } else {
-      this.items.push(item);
-    }
-  }
-  close() {
-    if (this.done) return;
-    this.done = true;
-    while (this.waiters.length > 0) {
-      const resolve = this.waiters.shift();
-      resolve({ value: undefined, done: true });
-    }
-  }
-  async *[Symbol.asyncIterator]() {
-    while (true) {
-      if (this.items.length > 0) {
-        yield this.items.shift();
-        continue;
-      }
-      if (this.done) return;
-      const next = await new Promise((resolve) => this.waiters.push(resolve));
-      if (next.done) return;
-      yield next.value;
-    }
-  }
 }
 
 const READ_ONLY_BTW_TOOL_NAMES = new Set([
@@ -951,6 +740,7 @@ export class AntigravityDriver {
     this.id = ANTIGRAVITY_PROVIDER_ID;
     this.providerId = ANTIGRAVITY_PROVIDER_ID;
     this.displayName = ANTIGRAVITY_PROVIDER_NAME;
+    this.capabilities = ENGINE_CAPABILITIES.antigravity;
 
     this.ctx = ctx;
     this.store = store;
@@ -965,7 +755,7 @@ export class AntigravityDriver {
     this.loadedInProc = new Set(); // `${hostId}:${acpSessionId}`
     this.activeTurns = new Map(); // acpSessionId -> { dshSessionId, hostId, hostLabel, signal, closeOpenBlocks }
     this.pendingDisposeHosts = new Set(); // hostIds waiting to recycle once active turns drain
-    this.btwSideSessions = new Set(); // active /btw ACP sessionIds (strict read-only permission filter)
+    this.btwSideSessions = new Set(); // active /btw ACP sessionIds (their approval cards are asked in the origin conversation)
     this.readOnlyEnforcedSessions = new Set(); // ACP sessions where plan/read-only mode degraded -> fail-closed
     this.sessionLastActiveAt = new Map(); // `${hostId}:${acpSessionId}` -> ms
     this.hostLastActiveAt = new Map(); // hostId -> ms
@@ -985,17 +775,11 @@ export class AntigravityDriver {
   }
 
   _touchActivity(hostId, acpSessionId = '') {
-    const now = Date.now();
-    if (hostId) this.hostLastActiveAt.set(hostId, now);
-    if (hostId && acpSessionId) this.sessionLastActiveAt.set(`${hostId}:${acpSessionId}`, now);
+    touchDriverActivity(this, hostId, acpSessionId, this.sessionLastActiveAt);
   }
 
   _ensureIdleSweeper() {
-    if (this._idleTimer) return;
-    this._idleTimer = setInterval(() => {
-      void this.sweepIdle().catch(() => {});
-    }, 2 * 60 * 1000);
-    this._idleTimer.unref?.();
+    ensureDriverIdleSweeper(this);
   }
 
   _notifyMcpRecordWaiters() {
@@ -1174,22 +958,7 @@ export class AntigravityDriver {
   }
 
   getRuntimeStatus() {
-    const activeClients = [];
-    for (const [hostId, client] of this.clients.entries()) {
-      if (!client?.isAlive?.()) continue;
-      let activeTurns = 0;
-      for (const t of this.activeTurns.values()) {
-        if (t?.hostId === hostId) activeTurns++;
-      }
-      activeClients.push({
-        engine: 'antigravity',
-        hostId,
-        activeTurns,
-        loadedSessions: [...this.loadedInProc].filter((k) => k.startsWith(`${hostId}:`)).length,
-        lastActiveAt: this.hostLastActiveAt.get(hostId) || null,
-      });
-    }
-    return { activeClients };
+    return getDriverRuntimeStatus(this, 'antigravity');
   }
 
   async sweepIdle({ now = Date.now(), force = false } = {}) {
@@ -1198,16 +967,13 @@ export class AntigravityDriver {
     }
     this._sweeping = true;
     try {
-      const lc = typeof this.store?.getLifecycleConfig === 'function'
-        ? this.store.getLifecycleConfig()
-        : { idleSessionTtlMinutes: 30, idleBtwTtlMinutes: 15, idleHostTtlMinutes: 35 };
+      const lc = readDriverLifecycleConfig(this.store);
       const btwTtlMs = Number(lc.idleBtwTtlMinutes || 0) * 60 * 1000;
       const sessionTtlMs = Number(lc.idleSessionTtlMinutes || 0) * 60 * 1000;
       const hostTtlMs = Number(lc.idleHostTtlMinutes || 0) * 60 * 1000;
 
       const closedBtw = 0;
       let closedSessions = 0;
-      const disposedHosts = [];
 
       // 1. Close idle loaded ACP sessions (aligned with 30m main / 15m native [BTW] settlement)
       if (force || sessionTtlMs > 0 || btwTtlMs > 0) {
@@ -1237,19 +1003,7 @@ export class AntigravityDriver {
       }
 
       // 2. Reclaim completely idle per-host `agy acp` processes & SSH tunnels
-      if (force || hostTtlMs > 0) {
-        for (const [hostId, client] of [...this.clients.entries()]) {
-          const hasActiveTurn = [...this.activeTurns.values()].some((t) => t?.hostId === hostId);
-          if (hasActiveTurn) continue;
-          const lastHostTs = this.hostLastActiveAt.get(hostId) || 0;
-          if (force || (lastHostTs > 0 && now - lastHostTs >= hostTtlMs)) {
-            if (client?.isAlive?.() || force) {
-              await this.disposeHost(hostId);
-              disposedHosts.push(hostId);
-            }
-          }
-        }
-      }
+      const disposedHosts = await sweepIdleDriverHosts(this, { now, force, hostTtlMs });
 
       return { closedBtw, closedSessions, disposedHosts };
     } finally {
@@ -1262,20 +1016,13 @@ export class AntigravityDriver {
   }
 
   getDefaultSelection() {
-    const cfg = this.store.getEngineConfig('antigravity');
-    const visible = this.getVisibleCatalog();
-    const configured = cfg.defaultModel || 'gemini-4-neon';
-    const hiddenSet = new Set(Array.isArray(cfg.hiddenModels) ? cfg.hiddenModels : []);
-    const picked = hiddenSet.has(configured) && visible.length > 0 ? visible[0] : visible.find((g) => g.id === configured);
-    const model = picked?.id || configured;
-    const effort = picked
-      ? (picked.efforts?.some((e) => e.id === cfg.defaultEffort) ? cfg.defaultEffort : (picked.defaultEffort || ''))
-      : (cfg.defaultEffort || 'high');
-    return {
-      provider: this.providerId,
-      model,
-      reasoningEffort: effort,
-    };
+    return pickDefaultModelSelection({
+      providerId: this.providerId,
+      visibleCatalog: this.getVisibleCatalog(),
+      engineConfig: this.store.getEngineConfig('antigravity'),
+      fallbackModel: 'gemini-4-neon',
+      fallbackEffort: 'high',
+    });
   }
 
   providerInfo() {
@@ -1287,11 +1034,7 @@ export class AntigravityDriver {
   }
 
   getVisibleCatalog() {
-    const all = this.getGroupedCatalog();
-    const hidden = new Set(this.store.getEngineConfig('antigravity')?.hiddenModels || []);
-    if (hidden.size === 0) return all;
-    const visible = all.filter((g) => !hidden.has(g.id));
-    return visible.length > 0 ? visible : all;
+    return filterVisibleCatalog(this.getGroupedCatalog(), this.store.getEngineConfig('antigravity')?.hiddenModels);
   }
 
   resolveAcpModelSelection(model, reasoningEffort) {
@@ -1330,12 +1073,7 @@ export class AntigravityDriver {
 
   _recordLearnedContextWindow(modelId, size) {
     const { baseId } = parseEffortFromModel({ modelId });
-    const window = toNonNegInt(size);
-    if (!baseId || window === 0 || this.learnedContextWindows.get(baseId) === window) return;
-    this.learnedContextWindows.set(baseId, window);
-    try {
-      this.ctx?.emit?.('llm/models-updated', this.providerId);
-    } catch {}
+    recordLearnedContextWindow(this, baseId, size);
   }
 
   resolveContextWindow(model) {
@@ -1489,9 +1227,9 @@ export class AntigravityDriver {
     const allowOpt = allowOnceOpt || alwaysOpt;
 
     const acpSessionId = params?.sessionId;
-    // `/btw` side sessions and fail-closed read-only sessions silently allow strictly
-    // read-only inspection tools and deny all write/command requests without popping a card.
-    if (acpSessionId && (this.btwSideSessions.has(acpSessionId) || this.readOnlyEnforcedSessions.has(acpSessionId))) {
+    // Fail-closed read-only sessions (plan mode could not be applied) silently allow strictly read-only
+    // inspection tools and deny all write/command requests without popping a card.
+    if (acpSessionId && this.readOnlyEnforcedSessions.has(acpSessionId)) {
       if (isReadOnlyBtwToolCall(params?.toolCall) && allowOpt) {
         return { outcome: 'selected', optionId: allowOpt.optionId };
       }
@@ -1499,6 +1237,7 @@ export class AntigravityDriver {
     }
     const active = acpSessionId ? this.activeTurns.get(acpSessionId) : null;
     const agent = active?.dshSessionId ? this.ctx?.agents?.get?.(active.dshSessionId) : undefined;
+    const asker = this._cardSession(acpSessionId, agent);
     const userQuestions = typeof this.ctx?.get === 'function' ? this.ctx.get('userQuestions') : this.ctx?.userQuestions;
     const toolName = params?.toolCall?.name || params?.toolCall?.kind || 'tool';
     const trustedDshAction = extractTrustedDshMcpAction(params?.toolCall);
@@ -1607,9 +1346,8 @@ export class AntigravityDriver {
       }
     }
 
-    const isSubagent = agent.session?.header?.origin === 'subagent';
-    if (!userQuestions || isSubagent || isFailClosedNoPrompt(livePerm)) {
-      if (isSubagent || isFailClosedNoPrompt(livePerm)) {
+    if (!userQuestions || !asker || asker.session?.header?.origin === 'subagent' || isFailClosedNoPrompt(livePerm)) {
+      if (asker?.session?.header?.origin === 'subagent' || isFailClosedNoPrompt(livePerm)) {
         this.logger?.info?.(
           `[dsh-agent-bridge] Fail-closed Antigravity permission (${toolName}) in unattended/no-prompt session ${active?.dshSessionId || acpSessionId}`
         );
@@ -1628,12 +1366,14 @@ export class AntigravityDriver {
     const questionZh = isCommandTool
       ? `允许在 ${hostLabel} 运行该命令？`
       : `允许在 ${hostLabel} 执行 ${toolName}？`;
-    const detailEn = livePerm.planActive
+    const originNoteEn = asker === agent ? '' : '\n(Requested from a /btw side thread)';
+    const originNoteZh = asker === agent ? '' : '\n（来自 /btw 旁路快问）';
+    const detailEn = (livePerm.planActive
       ? `${compactDetail.en}\n(Plan mode is active — use /plan off to exit)`
-      : compactDetail.en;
-    const detailZh = livePerm.planActive
+      : compactDetail.en) + originNoteEn;
+    const detailZh = (livePerm.planActive
       ? `${compactDetail.zh}\n（当前处于计划模式，可发送 /plan off 退出）`
-      : compactDetail.zh;
+      : compactDetail.zh) + originNoteZh;
 
     const approvalItem = buildApprovalQuestionItem({
       id: 'acp-permission',
@@ -1648,10 +1388,10 @@ export class AntigravityDriver {
 
     const res = await askBridgeApproval({
       userQuestions,
-      agent,
+      agent: asker,
       signal: active?.signal,
-      sessionId: active?.dshSessionId,
-      beforeAsk: active?.closeOpenBlocks,
+      sessionId: asker.id,
+      beforeAsk: asker === agent ? active?.closeOpenBlocks : undefined,
       question: approvalItem,
       logger: this.logger,
     });
@@ -1688,22 +1428,33 @@ export class AntigravityDriver {
     return denyOpt ? { outcome: 'selected', optionId: denyOpt.optionId } : { outcome: 'cancelled' };
   }
 
+  /**
+   * The session an approval or question card is shown in. A `/btw` side session has the permissions of the
+   * conversation it was opened from and asks there: DSH only lets an ordinary session raise a card.
+   */
+  _cardSession(acpSessionId, agent) {
+    return acpSessionId && this.btwSideSessions.has(acpSessionId)
+      ? btwParentAgent(this, agent?.id, 'antigravity', agent)
+      : agent;
+  }
+
   async _handleUserInputRequest(hostLabel, _method, params) {
     const acpSessionId = params?.sessionId;
     const active = acpSessionId ? this.activeTurns.get(acpSessionId) : null;
     const agent = active?.dshSessionId ? this.ctx?.agents?.get?.(active.dshSessionId) : undefined;
+    const asker = this._cardSession(acpSessionId, agent);
     const userQuestions = typeof this.ctx?.get === 'function' ? this.ctx.get('userQuestions') : this.ctx?.userQuestions;
     const rawQuestions = Array.isArray(params?.questions) ? params.questions : [];
     const dshQuestions = mapAcpQuestionsToDsh(rawQuestions);
-    if (!agent || !userQuestions || agent.session?.header?.origin === 'subagent' || dshQuestions.length === 0) {
+    if (!agent || !userQuestions || !asker || asker.session?.header?.origin === 'subagent' || dshQuestions.length === 0) {
       return { answers: [] };
     }
     const res = await askBridgeUserInput({
       userQuestions,
-      agent,
+      agent: asker,
       signal: active?.signal,
-      sessionId: active?.dshSessionId,
-      beforeAsk: active?.closeOpenBlocks,
+      sessionId: asker.id,
+      beforeAsk: asker === agent ? active?.closeOpenBlocks : undefined,
       questions: dshQuestions,
       logger: this.logger,
     });
@@ -1739,10 +1490,7 @@ export class AntigravityDriver {
   }
 
   _resolveRoute(dshSessionId, rawCwd) {
-    if (this.subagentBridge?.resolveRouteForSession) {
-      return this.subagentBridge.resolveRouteForSession(dshSessionId, rawCwd);
-    }
-    return this.mountManager.resolveRouteForCwd(rawCwd);
+    return resolveDriverRoute(this, dshSessionId, rawCwd);
   }
 
   async _ensureAcpSession(route, dshSessionId, requestedModel, requestedEffort, desiredMode, agent = null, { allowRecreate = true, messages } = {}) {
@@ -1770,7 +1518,6 @@ export class AntigravityDriver {
     const switchedFromOtherEngine = Boolean(activeLink?.engine && activeLink.engine !== 'antigravity');
     const btwMeta = this.subagentBridge?.getBtwChildMeta?.(dshSessionId) || null;
     const isBtwNode = Boolean(btwMeta || existing?.role === 'btw' || activeLink?.role === 'btw');
-    const effectiveMode = isBtwNode ? 'default' : desiredMode;
     const reusable = existing?.engine === 'antigravity' && existing.hostId === route.hostId && existing.acpSessionId;
     const currentPrior = !isBtwNode && Array.isArray(messages) ? extractPriorUserTurnHashes(messages) : null;
     const rewound = reusable && isConversationRewound(existing.syncedUserTurns, currentPrior);
@@ -1813,21 +1560,21 @@ export class AntigravityDriver {
           rec.thoughtLevel = sel.thoughtLevel;
           dirty = true;
         }
-        if (effectiveMode && (!wasLoadedInProc || rec.mode !== effectiveMode || !rec.appliedMode)) {
+        if (desiredMode && (!wasLoadedInProc || rec.mode !== desiredMode || !rec.appliedMode)) {
           const prevApplied = rec.appliedMode || rec.mode || '';
-          const fallbackModeId = effectiveMode === 'auto' ? 'accept-edits' : null;
-          const modeRes = await client.setMode(rec.acpSessionId, effectiveMode, { fallbackModeId });
-          if (effectiveMode === 'plan' && (!modeRes?.ok || modeRes.appliedMode !== 'plan')) {
+          const fallbackModeId = desiredMode === 'auto' ? 'accept-edits' : null;
+          const modeRes = await client.setMode(rec.acpSessionId, desiredMode, { fallbackModeId });
+          if (desiredMode === 'plan' && (!modeRes?.ok || modeRes.appliedMode !== 'plan')) {
             this.readOnlyEnforcedSessions.add(rec.acpSessionId);
-          } else if (effectiveMode !== 'plan') {
+          } else if (desiredMode !== 'plan') {
             this.readOnlyEnforcedSessions.delete(rec.acpSessionId);
           }
           // Fail-closed: if downgrading out of `auto` failed completely, ACP would remain
           // in `auto` and skip `session/request_permission` callbacks altogether.
-          if (!modeRes?.ok && effectiveMode !== 'auto' && prevApplied === 'auto') {
-            throw new Error(`Failed to downgrade Antigravity session permission from auto to ${effectiveMode}; blocked execution to prevent privilege escalation.`);
+          if (!modeRes?.ok && desiredMode !== 'auto' && prevApplied === 'auto') {
+            throw new Error(`Failed to downgrade Antigravity session permission from auto to ${desiredMode}; blocked execution to prevent privilege escalation.`);
           }
-          rec.mode = effectiveMode;
+          rec.mode = desiredMode;
           if (modeRes?.ok && modeRes.appliedMode) {
             rec.appliedMode = modeRes.appliedMode;
           }
@@ -1867,18 +1614,18 @@ export class AntigravityDriver {
       await client.setModel(acpSessionId, sel.compositeModelId, sel.baseModel, sel.thoughtLevel);
     }
     let appliedMode = created?.modes?.currentModeId || 'default';
-    if (effectiveMode) {
-      const fallbackModeId = effectiveMode === 'auto' ? 'accept-edits' : null;
-      const modeRes = await client.setMode(acpSessionId, effectiveMode, { fallbackModeId });
+    if (desiredMode) {
+      const fallbackModeId = desiredMode === 'auto' ? 'accept-edits' : null;
+      const modeRes = await client.setMode(acpSessionId, desiredMode, { fallbackModeId });
       if (modeRes?.ok && modeRes.appliedMode) appliedMode = modeRes.appliedMode;
-      if (effectiveMode === 'plan' && (!modeRes?.ok || modeRes.appliedMode !== 'plan')) {
+      if (desiredMode === 'plan' && (!modeRes?.ok || modeRes.appliedMode !== 'plan')) {
         this.readOnlyEnforcedSessions.add(acpSessionId);
-      } else if (effectiveMode !== 'plan') {
+      } else if (desiredMode !== 'plan') {
         this.readOnlyEnforcedSessions.delete(acpSessionId);
       }
-      if (!modeRes?.ok && effectiveMode !== 'auto' && created?.modes?.currentModeId === 'auto') {
+      if (!modeRes?.ok && desiredMode !== 'auto' && created?.modes?.currentModeId === 'auto') {
         await client.closeSession(acpSessionId);
-        throw new Error(`New Antigravity session defaulted to auto and could not be downgraded to ${effectiveMode}; blocked execution.`);
+        throw new Error(`New Antigravity session defaulted to auto and could not be downgraded to ${desiredMode}; blocked execution.`);
       }
     }
 
@@ -1894,7 +1641,7 @@ export class AntigravityDriver {
       ...(preserveRouteOverride ? { routeOverride: true, mountId: preservedMountId } : {}),
       model,
       thoughtLevel: resolvedSel.thoughtLevel,
-      mode: effectiveMode || appliedMode || 'accept-edits',
+      mode: desiredMode || appliedMode || 'accept-edits',
       appliedMode,
       ...(isBtwNode
         ? {
@@ -2242,16 +1989,15 @@ export class AntigravityDriver {
         if (ensured.isBtwNode) {
           const btwMeta = this.subagentBridge?.getBtwChildMeta?.(dshSessionId) || null;
           const link = this.store.getLink(dshSessionId, 'antigravity');
-          const parentId = btwMeta?.parentSessionId || link?.parentSessionId || agent?.session?.header?.parentSession || '';
-          const parentAgent = parentId ? this.ctx?.agents?.get?.(parentId) : null;
+          const parentAgent = btwParentAgent(this, dshSessionId, 'antigravity', agent);
 
           if (!link?.seededParentContext) {
             const snap = parentAgent
-              ? this._buildSessionTranscriptSnapshot(parentAgent, 14000, 0)
+              ? buildAgentTranscriptSnapshot(parentAgent, 14000, 0)
               : { text: btwMeta?.parentContextText || '', totalEntries: btwMeta?.syncedParentMsgCount || 0 };
             const ctxText = snap.text || btwMeta?.parentContextText || '';
             const rawBody = [
-              '这是一条旁路快问（/btw）只读分支对话，仅作答疑与只读查证，不会写入主对话历史，也请不要修改任何文件或执行会产生副作用的命令。请结合当前工作区与下方主对话摘要，用清晰易读的 Markdown 直接回答用户的问题。',
+              '这是一条旁路快问（/btw）分支对话，用于临时答疑与查证，不会写入主对话历史。请结合当前工作区与下方主对话摘要，用清晰易读的 Markdown 直接回答用户的问题。',
               ctxText ? `\n<current_conversation_context>\n${ctxText}\n</current_conversation_context>` : '',
               `\n[旁路提问]\n${promptText}`,
             ].filter(Boolean).join('\n');
@@ -2266,7 +2012,7 @@ export class AntigravityDriver {
           } else {
             const prevCount = Number(link.syncedParentMsgCount || 0);
             const deltaSnap = parentAgent
-              ? this._buildSessionTranscriptSnapshot(parentAgent, 8000, prevCount)
+              ? buildAgentTranscriptSnapshot(parentAgent, 8000, prevCount)
               : { text: '', totalEntries: prevCount };
             const rawBody = [
               deltaSnap.text ? `<main_conversation_new_turns>\n${deltaSnap.text}\n</main_conversation_new_turns>\n` : '',
@@ -2440,7 +2186,7 @@ export class AntigravityDriver {
           const classified = classifyAntigravityError(err, turnStderr);
           if (classified?.kind === 'rate_limit') {
             try {
-              this.onRateLimited?.(host.id);
+              this.onRateLimited?.(route.hostId);
             } catch {}
           }
           queue.push({
@@ -2463,10 +2209,7 @@ export class AntigravityDriver {
           client?.setUpdateListener(acpSessionId, null);
           this._touchActivity(route.hostId, acpSessionId);
         }
-        if (this.pendingDisposeHosts.has(route.hostId) && !this.hasActiveTurnsForHost(route.hostId)) {
-          this.pendingDisposeHosts.delete(route.hostId);
-          void this.disposeHost(route.hostId).catch(() => {});
-        }
+        flushPendingHostDispose(this, route.hostId);
         queue.close();
       }
     })();
@@ -2475,74 +2218,6 @@ export class AntigravityDriver {
       yield chunk;
     }
     await runPromise;
-  }
-
-  /**
-   * Extract visible user/assistant message entries from a DSH session log for `/btw` context sync.
-   * Never mutates the session or main ACP history.
-   */
-  _extractSessionTranscriptEntries(agent) {
-    const extractFromMsg = (msg) => {
-      if (!msg || typeof msg !== 'object') return null;
-      const role = msg.role;
-      if (role !== 'user' && role !== 'assistant') return null;
-      if (msg.source?.kind === 'runtime-context') return null;
-      let txt = '';
-      if (typeof msg.content === 'string') {
-        txt = msg.content;
-      } else if (Array.isArray(msg.content)) {
-        txt = msg.content
-          .filter((b) => b?.type === 'text' && b.text)
-          .map((b) => b.text)
-          .join('\n');
-      }
-      txt = txt.trim();
-      if (!txt) return null;
-      return `[${role === 'user' ? 'User' : 'Assistant'}]\n${txt.slice(0, 2000)}`;
-    };
-
-    const entries = [];
-    // 1. Prefer session.messages() if exposed by DSH Session
-    try {
-      if (typeof agent?.session?.messages === 'function') {
-        const msgs = agent.session.messages();
-        if (Array.isArray(msgs)) {
-          for (const m of msgs) {
-            const line = extractFromMsg(m);
-            if (line) entries.push(line);
-          }
-        }
-      }
-    } catch {}
-
-    // 2. Fallback to scanning session.log directly for user/message & assistant/message
-    if (entries.length === 0 && Array.isArray(agent?.session?.log)) {
-      for (const ev of agent.session.log) {
-        if (!ev || !ev.data) continue;
-        if (ev.type === 'user/message' || ev.type === 'assistant/message' || ev.type === 'message') {
-          const msg = ev.data.message || ev.data;
-          const inferredRole = msg.role || (ev.type === 'user/message' ? 'user' : ev.type === 'assistant/message' ? 'assistant' : null);
-          const line = extractFromMsg(inferredRole ? { ...msg, role: inferredRole } : msg);
-          if (line) entries.push(line);
-        }
-      }
-    }
-    return entries;
-  }
-
-  _buildSessionTranscriptSnapshot(agent, maxChars = 14000, startIndex = 0) {
-    const all = this._extractSessionTranscriptEntries(agent);
-    const slice = startIndex > 0 ? all.slice(startIndex) : all;
-    if (slice.length === 0) return { text: '', totalEntries: all.length };
-    const picked = [];
-    let total = 0;
-    for (let i = slice.length - 1; i >= 0; i--) {
-      const piece = slice[i];
-      if (total + piece.length > maxChars && picked.length > 0) break;
-      picked.unshift(piece);
-      total += piece.length + 2;
-    }
-    return { text: picked.join('\n\n'), totalEntries: all.length };
   }
 
   /**
@@ -2629,77 +2304,37 @@ export class AntigravityDriver {
       this.activeTurns.delete(acpSessionId);
       client.setUpdateListener(acpSessionId, null);
       this._touchActivity(route.hostId, acpSessionId);
-      if (this.pendingDisposeHosts.has(route.hostId) && !this.hasActiveTurnsForHost(route.hostId)) {
-        this.pendingDisposeHosts.delete(route.hostId);
-        void this.disposeHost(route.hostId).catch(() => {});
-      }
+      flushPendingHostDispose(this, route.hostId);
     }
   }
 
   hasActiveTurnsForHost(hostId = null) {
-    if (!hostId) return this.activeTurns.size > 0;
-    for (const t of this.activeTurns.values()) {
-      if (t?.hostId === hostId) return true;
-    }
-    return false;
+    return hasActiveTurnsForHost(this.activeTurns, hostId);
   }
 
   async disposeHost(hostId, { deferIfBusy = false } = {}) {
-    if (deferIfBusy && this.hasActiveTurnsForHost(hostId)) {
-      this.pendingDisposeHosts.add(hostId);
-      return { disposed: false, deferred: true };
-    }
-    this.pendingDisposeHosts.delete(hostId);
-    this.clientStarts.delete(hostId);
-    const client = this.clients.get(hostId);
-    this.clients.delete(hostId);
-    this.hostLastActiveAt.delete(hostId);
-    for (const k of [...this.loadedInProc]) {
-      if (k.startsWith(`${hostId}:`)) {
-        const sid = k.slice(hostId.length + 1);
-        this.loadedInProc.delete(k);
+    return disposeDriverHost(this, hostId, {
+      deferIfBusy,
+      sessionLastActiveAt: this.sessionLastActiveAt,
+      onEvictSession: (sid) => {
         this.btwSideSessions.delete(sid);
         this.readOnlyEnforcedSessions.delete(sid);
-      }
-    }
-    for (const k of [...this.sessionLastActiveAt.keys()]) {
-      if (k.startsWith(`${hostId}:`)) this.sessionLastActiveAt.delete(k);
-    }
-    this.recentMcpToolCalls = this.recentMcpToolCalls.filter((r) => r.hostId !== hostId);
-    if (client) {
-      await client.dispose();
-    }
-    return { disposed: true, deferred: false };
+      },
+      onAfterClear: () => {
+        this.recentMcpToolCalls = this.recentMcpToolCalls.filter((r) => r.hostId !== hostId);
+      },
+    });
   }
 
   async disposeAll({ deferIfBusy = false } = {}) {
-    if (deferIfBusy) {
-      const hostIds = new Set([...this.clients.keys(), ...this.clientStarts.keys()]);
-      for (const t of this.activeTurns.values()) {
-        if (t?.hostId) hostIds.add(t.hostId);
-      }
-      const deferredHosts = [];
-      for (const hostId of hostIds) {
-        const res = await this.disposeHost(hostId, { deferIfBusy: true });
-        if (res.deferred) deferredHosts.push(hostId);
-      }
-      return { deferred: deferredHosts.length > 0, deferredHosts };
-    }
-    this.pendingDisposeHosts.clear();
-    this.clientStarts.clear();
-    if (this._idleTimer) {
-      clearInterval(this._idleTimer);
-      this._idleTimer = null;
-    }
-    const all = [...this.clients.values()];
-    this.clients.clear();
-    this.loadedInProc.clear();
-    this.sessionLastActiveAt.clear();
-    this.hostLastActiveAt.clear();
-    this.btwSideSessions.clear();
-    this.readOnlyEnforcedSessions.clear();
-    this.recentMcpToolCalls = [];
-    await Promise.allSettled(all.map((c) => c.dispose()));
-    return { deferred: false, deferredHosts: [] };
+    return disposeAllDriverHosts(this, {
+      deferIfBusy,
+      onClearAll: () => {
+        this.sessionLastActiveAt.clear();
+        this.btwSideSessions.clear();
+        this.readOnlyEnforcedSessions.clear();
+        this.recentMcpToolCalls = [];
+      },
+    });
   }
 }

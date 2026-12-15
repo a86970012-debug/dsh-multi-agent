@@ -28,10 +28,14 @@ let pendingResolvePromise = null;
 let warnedMissingPluginRecordApi = false;
 
 /**
- * Resolve DSH's live host `@deepseek-ai/dsh-session` `appendPluginRecord` export.
- * Must resolve the exact singleton loaded by the running DSH host because
- * `appendPluginRecord` invokes a private method (`Session.#appendRecord`).
+ * Resolve DSH's live host `appendPluginRecord` export.
+ * DSH 0.3+ exports `appendPluginRecord` from `@deepseek-ai/dsh-session-store`
+ * (DSH 0.2.x exported it from `@deepseek-ai/dsh-session`). Must resolve the exact
+ * singleton loaded by the running DSH host because `appendPluginRecord` accesses
+ * module-private Session commit state.
  */
+const SESSION_STORE_PACKAGES = ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session'];
+
 export async function resolveAppendPluginRecord(ctx = null, logger = null) {
   if (typeof cachedAppendPluginRecord === 'function') {
     return cachedAppendPluginRecord;
@@ -45,65 +49,77 @@ export async function resolveAppendPluginRecord(ctx = null, logger = null) {
 
   pendingResolvePromise = (async () => {
     // 1. Primary path: host runtime interception routes peerDependencies to the live singleton
-    try {
-      const mod = await import('@deepseek-ai/dsh-session');
-      if (typeof mod?.appendPluginRecord === 'function') {
-        cachedAppendPluginRecord = mod.appendPluginRecord;
-        return cachedAppendPluginRecord;
-      }
-    } catch {}
+    for (const pkgName of SESSION_STORE_PACKAGES) {
+      try {
+        const mod = await import(pkgName);
+        if (typeof mod?.appendPluginRecord === 'function') {
+          cachedAppendPluginRecord = mod.appendPluginRecord;
+          return cachedAppendPluginRecord;
+        }
+      } catch {}
+    }
 
     // 2. Fallback via Cordis pluginPackages runtime resolution table
+    let pluginPackages = null;
+    let entries = null;
+    let anchorUrl;
     try {
-      const pluginPackages = ctx?.get?.('pluginPackages');
-      const entries = pluginPackages?.resolution?.entries;
-      const entry = Array.isArray(entries)
-        ? entries.find((item) => item?.name === '@deepseek-ai/dsh-session' && typeof item?.packageDir === 'string')
-        : null;
-      const pkgDir = entry?.packageDir
-        || pluginPackages?.packageOf?.(
-          '@deepseek-ai/dsh-session',
-          ctx?.get?.('profileContext')?.installAnchor
-            ? pathToFileURL(ctx.get('profileContext').installAnchor).href
-            : undefined
-        )?.dir;
-      if (pkgDir) {
-        let entryFile = 'lib/index.js';
-        try {
-          const manifest = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
-          if (typeof manifest?.main === 'string' && manifest.main.trim()) {
-            entryFile = manifest.main.trim();
-          }
-        } catch {}
-        const targetUrl = pathToFileURL(path.resolve(pkgDir, entryFile)).href;
-        const mod = await import(targetUrl);
-        if (typeof mod?.appendPluginRecord === 'function') {
-          cachedAppendPluginRecord = mod.appendPluginRecord;
-          return cachedAppendPluginRecord;
-        }
+      pluginPackages = ctx?.get?.('pluginPackages') || null;
+      entries = pluginPackages?.resolution?.entries || null;
+      const installAnchor = ctx?.get?.('profileContext')?.installAnchor;
+      if (typeof installAnchor === 'string' && installAnchor.trim()) {
+        anchorUrl = pathToFileURL(installAnchor).href;
       }
     } catch {}
+    for (const pkgName of SESSION_STORE_PACKAGES) {
+      try {
+        const entry = Array.isArray(entries)
+          ? entries.find((item) => item?.name === pkgName && typeof item?.packageDir === 'string')
+          : null;
+        const pkgDir = entry?.packageDir
+          || pluginPackages?.packageOf?.(pkgName, anchorUrl)?.dir;
+        if (pkgDir) {
+          let entryFile = 'lib/index.js';
+          try {
+            const manifest = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+            if (typeof manifest?.main === 'string' && manifest.main.trim()) {
+              entryFile = manifest.main.trim();
+            }
+          } catch {}
+          const targetUrl = pathToFileURL(path.resolve(pkgDir, entryFile)).href;
+          const mod = await import(targetUrl);
+          if (typeof mod?.appendPluginRecord === 'function') {
+            cachedAppendPluginRecord = mod.appendPluginRecord;
+            return cachedAppendPluginRecord;
+          }
+        }
+      } catch {}
+    }
 
     // 3. Fallback via Cordis Loader internal ESM importer anchored at the DSH install
+    let internal = null;
     try {
-      const installAnchor = ctx?.get?.('profileContext')?.installAnchor;
-      const internal = ctx?.loader?.internal;
-      if (installAnchor && typeof internal?.import === 'function') {
-        const mod = await internal.import('@deepseek-ai/dsh-session', pathToFileURL(installAnchor).href, {});
-        if (typeof mod?.appendPluginRecord === 'function') {
-          cachedAppendPluginRecord = mod.appendPluginRecord;
-          return cachedAppendPluginRecord;
-        }
-      }
+      internal = ctx?.get?.('loader')?.internal || null;
     } catch {}
+    if (anchorUrl && typeof internal?.import === 'function') {
+      for (const pkgName of SESSION_STORE_PACKAGES) {
+        try {
+          const mod = await internal.import(pkgName, anchorUrl, {});
+          if (typeof mod?.appendPluginRecord === 'function') {
+            cachedAppendPluginRecord = mod.appendPluginRecord;
+            return cachedAppendPluginRecord;
+          }
+        } catch {}
+      }
+    }
 
-    if (ctx) {
+    if (pluginPackages || anchorUrl) {
       negativeResolvedWithCtx = true;
     }
     if (!warnedMissingPluginRecordApi) {
       warnedMissingPluginRecordApi = true;
       logger?.warn?.(
-        '[dsh-agent-bridge] @deepseek-ai/dsh-session appendPluginRecord unavailable; falling back to plain tool trajectory to avoid writing non-ignorable session events'
+        '[dsh-agent-bridge] @deepseek-ai/dsh-session-store appendPluginRecord unavailable; falling back to plain tool trajectory to avoid writing non-ignorable session events'
       );
     }
     return null;

@@ -165,7 +165,7 @@ export class CommandsBridge {
       {
         definitionId: 'dsh-agent-bridge:btw',
         name: 'btw',
-        description: 'Open a read-only [BTW] side conversation in the right sidebar (supports @codex, @deepseek, @gemini, and @host)',
+        description: 'Open a [BTW] side conversation in the right sidebar inheriting this conversation’s permissions (supports @codex, @deepseek, @gemini, and @host)',
         input: { hint: '[@codex/@deepseek/@gemini] [@host] <question>' },
         onlyIfMissing: !includeExternalCommands,
         handler: async ({ agent, rawInput }) => {
@@ -174,7 +174,7 @@ export class CommandsBridge {
           if (!raw) {
             return {
               kind: 'error',
-              text: 'Usage: /btw [@codex | @deepseek | @gemini] [@host] <question> (opens a read-only [BTW] side conversation in the right sidebar without modifying main history).',
+              text: 'Usage: /btw [@codex | @deepseek | @gemini] [@host] <question> (opens a [BTW] side conversation in the right sidebar without modifying main history; inherits this conversation’s permissions).',
             };
           }
 

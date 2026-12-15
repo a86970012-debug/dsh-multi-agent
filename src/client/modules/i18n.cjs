@@ -63,14 +63,14 @@ const ZH_DICT = {
   'tool.web.footnotes': '脚注',
 
   // BTW native action dock
-  'btw.branchBadge': '旁问（只读）',
+  'btw.branchBadge': '旁问',
   'btw.branchHint': '可将结论填入原对话、直接发回或转为独立会话',
   'btw.insertToMain': '填入原对话',
   'btw.insertToMainTitle': '将旁问结论填入原对话输入框，发送前可编辑',
   'btw.sendToMain': '直接发回',
   'btw.sendToMainTitle': '将旁问结论发回原对话并继续讨论',
   'btw.promote': '转为独立会话',
-  'btw.promoteTitle': '带着当前上下文新建一条独立可读写主对话',
+  'btw.promoteTitle': '带着当前上下文新建一条独立主对话',
   'btw.working': '处理中…',
 
   // Directory modal
@@ -432,14 +432,14 @@ const EN_DICT = {
   'tool.web.footnotes': 'Footnotes',
 
   // BTW native action dock
-  'btw.branchBadge': 'Side conversation (read-only)',
+  'btw.branchBadge': 'Side conversation',
   'btw.branchHint': 'Insert the answer, send it back, or open a standalone conversation',
   'btw.insertToMain': 'Insert into main',
   'btw.insertToMainTitle': 'Insert the side conversation answer into the original draft',
   'btw.sendToMain': 'Send to main',
   'btw.sendToMainTitle': 'Send the side conversation answer to the original thread',
   'btw.promote': 'Promote to standalone',
-  'btw.promoteTitle': 'Create a new standalone read-write session with this context',
+  'btw.promoteTitle': 'Create a new standalone session with this context',
   'btw.working': 'Working…',
 
   // Directory modal

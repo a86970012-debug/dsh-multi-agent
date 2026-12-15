@@ -316,10 +316,17 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
       order,
       interpolate: false,
       text: (context) => {
-        if (!nativeSpawnToolDef || !context?.toolSet) return '';
-        return spCtx.tools.get('dsh_spawn_subagent', context.scope, context.toolSet) === nativeSpawnToolDef
-          ? subagentBridge.getNativeToolPromptGuidance()
-          : '';
+        if (!nativeSpawnToolDef) return '';
+        try {
+          const resolved = typeof spCtx.tools.registered === 'function'
+            ? spCtx.tools.registered('dsh_spawn_subagent', context?.scope)
+            : spCtx.tools.get('dsh_spawn_subagent', context?.scope);
+          return resolved === nativeSpawnToolDef
+            ? subagentBridge.getNativeToolPromptGuidance()
+            : '';
+        } catch {
+          return '';
+        }
       },
     });
     if (typeof disposeSection === 'function') {
@@ -368,6 +375,30 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
     }
   };
 
+  // A `[BTW]` side thread, and a standalone session forked from it, take the permission preset of the
+  // conversation the side thread was opened from (DSH native `permissionPresets`); an unloaded origin or a
+  // `custom` preset falls back to the profile default.
+  const inheritOriginPermissions = (agent, btwMeta) => {
+    try {
+      const permSvc = typeof ctx?.get === 'function' ? ctx.get('permissionPresets') : ctx?.permissionPresets;
+      if (typeof permSvc?.set !== 'function') return;
+      const originId = String(btwMeta?.parentSessionId || '').trim();
+      const origin = originId ? ctx.agents?.get?.(originId) : null;
+      const originPreset = origin?.session ? permSvc.current(origin.session) : '';
+      const selectable = (name) => {
+        try {
+          permSvc.resolve(name);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      permSvc.set(agent.session, selectable(originPreset) ? originPreset : permSvc.catalog().defaultPreset);
+    } catch (permErr) {
+      logger?.warn?.(`[dsh-agent-bridge] failed to inherit the origin permissions for ${agent?.id}: ${permErr?.message || permErr}`);
+    }
+  };
+
   ctx.on('agent/created', (ev) => {
     try {
       const agent = ev?.agent || ev;
@@ -394,24 +425,15 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         } catch {}
       }
       if (btwMeta) {
-        // Apply DSH's native `read-only` preset to ALL `[BTW]` child sessions
-        // (DSH, Antigravity, and Codex) so the composer badge always reflects read-only mode.
-        try {
-          const permSvc = typeof ctx?.get === 'function' ? ctx.get('permissionPresets') : ctx?.permissionPresets;
-          const applyRes = typeof permSvc?.select === 'function'
-            ? permSvc.select(agent.session, 'read-only')
-            : (typeof permSvc?.set === 'function' ? permSvc.set(agent.session, 'read-only') : null);
-          Promise.resolve(applyRes).catch((permErr) => {
-            logger?.warn?.(`[dsh-agent-bridge] failed to set read-only preset on BTW child ${sid}: ${permErr?.message || permErr}`);
-          });
-        } catch (permErr) {
-          logger?.warn?.(`[dsh-agent-bridge] failed to set read-only preset on BTW child ${sid}: ${permErr?.message || permErr}`);
-        }
+        // A side thread continues the origin conversation with the same permissions. DSH already delegates
+        // the sandbox to a child session; this adds that conversation's preset with its approval policy.
+        // Plan mode is not carried over: nothing inside a side thread can switch it off again.
+        inheritOriginPermissions(agent, btwMeta);
         if (btwMeta.target === 'dsh' && !btwMeta.injectedContext && typeof agent.inject === 'function') {
           btwMeta.injectedContext = true;
           const envelopeParts = [
-            '这是一条只读旁路快问（/btw）分支对话，用于临时答疑与只读查证。',
-            '在当前 BTW 旁路分支内，请勿修改工作区文件或执行会产生副作用的命令；若用户后续将本会话 Fork 转为独立主对话，则恢复正常读写能力。',
+            '这是一条旁路快问（/btw）分支对话，用于临时答疑与查证，不会写入主对话历史。',
+            '本分支的权限与主对话一致。请结合当前工作区与下方主对话摘要，用清晰易读的 Markdown 直接回答用户的问题。',
           ];
           if (btwMeta.parentContextText) {
             envelopeParts.push(`<current_conversation_context>\n${btwMeta.parentContextText}\n</current_conversation_context>`);
@@ -445,6 +467,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
             sourceBtwMeta: srcBtw || null,
             sourceRouteOverride: srcRouteOverride || null,
           });
+          if (srcBtw) inheritOriginPermissions(agent, srcBtw);
           // Ensure the promoted standalone session carries the source child's provider/model
           const srcProvider = srcBtw?.provider || srcLink?.engine || '';
           const srcModel = srcBtw?.model || srcLink?.model || '';
@@ -731,9 +754,9 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         if (!sessionCwd) {
           const persistence = typeof ctx?.get === 'function' ? ctx.get('sessionPersistence') : ctx?.sessionPersistence;
           try {
-            const stored = typeof persistence?.inspect === 'function'
-              ? await persistence.inspect(sessionId)
-              : await persistence?.read?.(sessionId);
+            const stored = typeof persistence?.stat === 'function'
+              ? await persistence.stat(sessionId)
+              : null;
             sessionCwd = stored?.header?.cwd;
           } catch {}
         }
@@ -1005,6 +1028,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
           if (res?.deferred) deferredRestart = true;
         };
         if (prevSubagents.enabled !== nextSubagents.enabled || prevAutomation.enabled !== store.getAutomationConfig().enabled) {
+          enabledChanged = true;
           const resList = await Promise.allSettled(activeDrivers.map((d) => disposeDriverSafely(d)));
           for (const r of resList) {
             if (r.status === 'rejected') logger?.warn?.('[dsh-agent-bridge] settings dispose warning:', r.reason);
@@ -1037,6 +1061,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         }
 
         if (enabledChanged) {
+          try { ctx.emit?.('tools/change'); } catch {}
           try {
             const list = typeof ctx.agents?.list === 'function' ? ctx.agents.list() : [];
             for (const a of list) commandsBridge.syncAgent(a);
@@ -1655,6 +1680,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
               ctx.get?.('sessionTitle')?.rename?.(newAgent.session, cleanTitle);
             } catch {}
           }
+          if (srcBtw) inheritOriginPermissions(newAgent, srcBtw);
           const srcProvider = srcBtw?.provider || srcLink?.engine || '';
           const srcModel = srcBtw?.model || srcLink?.model || '';
           const srcEffort = srcBtw?.reasoningEffort || srcLink?.effort || srcLink?.thoughtLevel || '';

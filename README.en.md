@@ -15,10 +15,10 @@ Run **Antigravity** (Gemini / Claude / GPT) and **OpenAI Codex** directly inside
 ### Multi-Engine Collaboration, Not Just Model Switching
 - **Switch models mid-conversation**: Move freely between Antigravity, Codex, and DeepSeek in the same thread—visible history carries over while each engine keeps its own thread handle.
 - **Event-driven cross-engine subagents**: Delegate background tasks across engines and hosts without polling loops; DSH wakes the parent automatically as each child finishes.
-- **Read-only `/btw` side questions**: Run `/btw <question>` (or `/btw @codex <question>`) in the right sidebar without waking the main conversation, then insert back, send back, or promote to a standalone session.
+- **`/btw` side questions**: Run `/btw <question>` (or `/btw @codex <question>`) in the right sidebar without waking the main conversation. A side question takes the main conversation's permissions, so under full access it reads and writes directly; then insert back, send back, or promote to a standalone session.
 
 ### Authentic Native DSH Experience
-- **Zero runtime dependencies, native UI**: Built with `dependencies: {}` and DSH `0.2.2+` UI primitives and theme tokens—Light/Dark themes, English/Simplified Chinese, and narrow viewports work seamlessly.
+- **Zero runtime dependencies, native UI**: Built with `dependencies: {}` and DSH `0.3+` UI primitives and theme tokens—Light/Dark themes, English/Simplified Chinese, and narrow viewports work seamlessly.
 - **Complete native workflow**: Image and file attachments, collapsed changed-files cards with right-sidebar diff review, right-sidebar local and SSH file previews, learned context windows, native approval and question cards, and real read-only Codex `/plan` mode.
 - **Quiet defaults**: Leaves your existing default preset and model untouched. Schedules/jobs (`dsh_schedule` / `dsh_job`), left-sidebar entry, and host self-restart are all opt-in.
 
@@ -56,7 +56,7 @@ You can also search for `@gufch3/dsh-multi-agent` in `dshmarket` ([DSH Plugin Ma
 
 ## Requirements
 
-- Node.js `>=20` and DSH `>=0.2.2-rc.1 <0.3.0`.
+- Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.3.0-rc.1 <0.4.0`.
 - `agy` or `codex` CLI installed on the local or SSH host that runs the engine.
 - OpenSSH client on the DSH host and POSIX `sh` + `base64` on SSH hosts (`python3` is also required on SSH hosts for remote subagents/automation and Antigravity quota lookups).
 

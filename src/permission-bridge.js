@@ -125,31 +125,22 @@ export function readSessionPermissions(ctx, agent, logger = null) {
     log?.warn?.(`[dsh-agent-bridge] failed to read planMode state: ${err?.message || err}`);
   }
 
-  // 2. Read Permission Presets (ctx.permissionPresets)
+  // 2. Read Permission Presets (ctx.permissionPresets — prefer live `permissionState()` so
+  //    explicit session overrides like delegated `auto` subagents' `approval: 'never'` are preserved,
+  //    then recover any missing knobs from public events, then `resolve(preset)`).
+  let permSvc = null;
   try {
-    const permSvc = readOptionalService(agent?.ctx, 'permissionPresets') || readOptionalService(ctx, 'permissionPresets');
+    permSvc = readOptionalService(agent?.ctx, 'permissionPresets') || readOptionalService(ctx, 'permissionPresets');
     if (permSvc) {
+      if (typeof permSvc.current === 'function') {
+        preset = permSvc.current(session) ?? null;
+      }
       if (typeof permSvc.permissionState === 'function') {
         const st = permSvc.permissionState(session);
         if (st) {
           sandbox = st.sandbox ?? null;
           approval = st.approval ?? null;
-          if (st.preset) preset = st.preset;
-        }
-      }
-      if (!preset && typeof permSvc.current === 'function') {
-        preset = permSvc.current(session) ?? null;
-      }
-      if ((!sandbox || !approval) && preset && preset !== 'custom' && typeof permSvc.resolve === 'function') {
-        try {
-          const spec = permSvc.resolve(preset);
-          if (spec) {
-            sandbox = sandbox ?? spec.sandbox ?? null;
-            approval = approval ?? spec.approval ?? null;
-          }
-        } catch (resolveErr) {
-          log?.warn?.(`[dsh-agent-bridge] permissionPresets.resolve(${preset}) failed: ${resolveErr?.message || resolveErr}`);
-          permError = true;
+          if (!preset && st.preset) preset = st.preset;
         }
       }
     }
@@ -158,19 +149,27 @@ export function readSessionPermissions(ctx, agent, logger = null) {
     permError = true;
   }
 
-  // 3. Fallback: scan session log directly if services weren't injected or errored
-  const useLoggedPermissions = preset === null && sandbox === null && approval === null;
-  if ((!planRead || useLoggedPermissions) && Array.isArray(session.log)) {
-    for (let i = session.log.length - 1; i >= 0; i--) {
-      const ev = session.log[i];
+  // 3. Recover explicit session events when either knob or plan state is still unknown
+  const needLoggedPermissions = sandbox === null || approval === null || preset === null;
+  if (!planRead || needLoggedPermissions) {
+    let events = [];
+    try {
+      events = typeof session.snapshotEvents === 'function'
+        ? (session.snapshotEvents() || [])
+        : (Array.isArray(session.log) ? session.log : []);
+    } catch (err) {
+      log?.warn?.(`[dsh-agent-bridge] failed to read session events: ${err?.message || err}`);
+    }
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
       if (!ev) continue;
-      if (useLoggedPermissions && preset === null && ev.type === 'permission/preset' && ev.data?.preset) {
+      if (preset === null && ev.type === 'permission/preset' && ev.data?.preset) {
         preset = ev.data.preset;
       }
-      if (useLoggedPermissions && sandbox === null && ev.type === 'sandbox/mode' && ev.data?.mode) {
+      if (sandbox === null && ev.type === 'sandbox/mode' && ev.data?.mode) {
         sandbox = ev.data.mode;
       }
-      if (useLoggedPermissions && approval === null && ev.type === 'approval/policy' && ev.data?.policy) {
+      if (approval === null && ev.type === 'approval/policy' && ev.data?.policy) {
         approval = ev.data.policy;
       }
       if (!planRead && ev.type === 'plan/mode' && typeof ev.data?.active === 'boolean') {
@@ -180,7 +179,24 @@ export function readSessionPermissions(ctx, agent, logger = null) {
     }
   }
 
+  // 4. Fill any still-missing knob from `permissionPresets.resolve(preset)`
+  if (permSvc && (!sandbox || !approval) && preset && preset !== 'custom' && typeof permSvc.resolve === 'function') {
+    try {
+      const spec = permSvc.resolve(preset);
+      if (spec) {
+        sandbox = sandbox ?? spec.sandbox ?? null;
+        approval = approval ?? spec.approval ?? null;
+      }
+    } catch (resolveErr) {
+      log?.warn?.(`[dsh-agent-bridge] permissionPresets.resolve(${preset}) failed: ${resolveErr?.message || resolveErr}`);
+      permError = true;
+    }
+  }
+
   if (permError && !sandbox && !approval) {
+    if (preset === 'read-only') {
+      return { planActive, preset, sandbox: 'read-only', approval: 'ask' };
+    }
     return { planActive, preset: null, sandbox: 'workspace-write', approval: 'ask' };
   }
 

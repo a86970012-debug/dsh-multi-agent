@@ -301,8 +301,6 @@ function BtwNodeActionDock({ sessionId, ctx, sessions, btwClient }) {
       const wsNav = ctx?.get?.('uiWorkspace');
       if (typeof wsNav?.openSession === 'function') {
         wsNav.openSession(newId);
-      } else {
-        sessions.open?.(newId);
       }
       showToast('ok', { key: 'btw.promoted' });
     } catch (err) {

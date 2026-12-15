@@ -1446,7 +1446,7 @@ const CSS = `
     flex-wrap: wrap;
     min-width: 0;
   }
-  .dab-quota-refresh-btn {
+  .dab-quota-refresh-btn.dab-quota-refresh-btn {
     min-width: 24px;
     width: 24px;
     height: 24px;

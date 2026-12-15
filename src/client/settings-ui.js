@@ -1938,7 +1938,7 @@ window.__ModuleLoader__.load({
           flex-wrap: wrap;
           min-width: 0;
         }
-        .dab-quota-refresh-btn {
+        .dab-quota-refresh-btn.dab-quota-refresh-btn {
           min-width: 24px;
           width: 24px;
           height: 24px;
@@ -2256,14 +2256,14 @@ window.__ModuleLoader__.load({
         'tool.web.footnotes': '脚注',
 
         // BTW native action dock
-        'btw.branchBadge': '旁问（只读）',
+        'btw.branchBadge': '旁问',
         'btw.branchHint': '可将结论填入原对话、直接发回或转为独立会话',
         'btw.insertToMain': '填入原对话',
         'btw.insertToMainTitle': '将旁问结论填入原对话输入框，发送前可编辑',
         'btw.sendToMain': '直接发回',
         'btw.sendToMainTitle': '将旁问结论发回原对话并继续讨论',
         'btw.promote': '转为独立会话',
-        'btw.promoteTitle': '带着当前上下文新建一条独立可读写主对话',
+        'btw.promoteTitle': '带着当前上下文新建一条独立主对话',
         'btw.working': '处理中…',
 
         // Directory modal
@@ -2625,14 +2625,14 @@ window.__ModuleLoader__.load({
         'tool.web.footnotes': 'Footnotes',
 
         // BTW native action dock
-        'btw.branchBadge': 'Side conversation (read-only)',
+        'btw.branchBadge': 'Side conversation',
         'btw.branchHint': 'Insert the answer, send it back, or open a standalone conversation',
         'btw.insertToMain': 'Insert into main',
         'btw.insertToMainTitle': 'Insert the side conversation answer into the original draft',
         'btw.sendToMain': 'Send to main',
         'btw.sendToMainTitle': 'Send the side conversation answer to the original thread',
         'btw.promote': 'Promote to standalone',
-        'btw.promoteTitle': 'Create a new standalone read-write session with this context',
+        'btw.promoteTitle': 'Create a new standalone session with this context',
         'btw.working': 'Working…',
 
         // Directory modal
@@ -6796,8 +6796,6 @@ window.__ModuleLoader__.load({
             const wsNav = ctx?.get?.('uiWorkspace');
             if (typeof wsNav?.openSession === 'function') {
               wsNav.openSession(newId);
-            } else {
-              sessions.open?.(newId);
             }
             showToast('ok', { key: 'btw.promoted' });
           } catch (err) {
@@ -8508,7 +8506,9 @@ window.__ModuleLoader__.load({
 
       function BridgeApprovalCard({ matched, resolveText, renderFactorySlot }) {
         const { pending, item, intent } = matched;
-        const always = intent.always;
+        const remember = intent.remember && typeof intent.remember === 'object' && intent.remember.approve && intent.remember.reject
+          ? intent.remember
+          : null;
         const answer = (label) => pending.answer({ answers: [{ id: item.id, selected: [label] }] });
         const title = intent.display?.question
           ? resolveText(intent.display.question)
@@ -8516,7 +8516,9 @@ window.__ModuleLoader__.load({
         const description = item.detail !== undefined
           ? (intent.display?.detail ? resolveText(intent.display.detail) : item.detail)
           : undefined;
-        const allowLabel = intent.display?.approve
+        // When `remember` is shown, let DSH 0.3 ApprovalCard render its native localized Allow label
+        // instead of overriding with Allow-once while the Remember checkbox grants Always.
+        const allowLabel = !remember && intent.display?.approve
           ? resolveText(intent.display.approve)
           : undefined;
 
@@ -8537,7 +8539,14 @@ window.__ModuleLoader__.load({
           },
           onAllow: () => answer(intent.approve),
           onReject: () => answer(intent.reject),
-          ...(always !== undefined ? { onAlways: () => answer(always) } : {}),
+          ...(remember
+            ? {
+                remember: {
+                  onAllow: () => answer(remember.approve),
+                  onReject: () => answer(remember.reject),
+                },
+              }
+            : {}),
         });
       }
 
@@ -8817,7 +8826,6 @@ window.__ModuleLoader__.load({
               const target = { parentSessionId, childSessionId: childId, mode };
               const workspace = ctx.get?.('uiWorkspace');
               if (typeof workspace?.openSession === 'function') workspace.openSession(target);
-              else sessionsSvc?.openSubagent?.(target);
             } catch {}
           };
           const isReady = () => {
@@ -8833,7 +8841,7 @@ window.__ModuleLoader__.load({
             }
           };
           const refresh = () => {
-            try { sessionsSvc?.refreshSubagents?.(parentSessionId)?.catch?.(() => {}); } catch {}
+            try { sessionsSvc?.refresh?.()?.catch?.(() => {}); } catch {}
             try { sessionsSvc?.refreshProjections?.(childId)?.catch?.(() => {}); } catch {}
             try { sessionsSvc?.refreshProjections?.(parentSessionId)?.catch?.(() => {}); } catch {}
           };

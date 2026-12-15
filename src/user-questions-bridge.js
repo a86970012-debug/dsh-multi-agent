@@ -185,7 +185,10 @@ export function buildApprovalQuestionItem({
     { label: 'Deny', description: 'Reject this request' },
   ];
   if (allowAlways) {
-    options.push({ label: 'Always', description: 'Approve similar requests in this session' });
+    options.push(
+      { label: 'Always', description: 'Approve similar requests in this session' },
+      { label: 'Never', description: 'Reject similar requests in this session' },
+    );
   }
 
   return {
@@ -198,12 +201,12 @@ export function buildApprovalQuestionItem({
       kind: 'approval',
       approve: 'Allow',
       reject: 'Deny',
-      ...(allowAlways ? { always: 'Always' } : {}),
+      ...(allowAlways ? { remember: { approve: 'Always', reject: 'Never' } } : {}),
       subject: { name: truncateText(subjectName || header || id, 120) },
       display: {
         question: { en: qEn, zh: qZh },
         detail: { en: dEn, zh: dZh },
-        approve: { en: approveEn, zh: approveZh },
+        ...(!allowAlways ? { approve: { en: approveEn, zh: approveZh } } : {}),
       },
     },
   };
@@ -253,6 +256,7 @@ export async function askBridgeApproval({
       if (Array.isArray(selected) && selected.length === 1) {
         if (selected[0] === 'Always') return { outcome: 'always' };
         if (selected[0] === 'Allow') return { outcome: 'allow' };
+        if (selected[0] === 'Never') return { outcome: 'deny', remembered: true };
       }
       return { outcome: 'deny' };
     } catch (err) {
