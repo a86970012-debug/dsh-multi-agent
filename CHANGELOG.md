@@ -7,6 +7,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### 中文
 
+#### 精简预设与降低标准模式干扰
+- **移除独立的 `External Agent` 预设**：直接在 DSH 标准模式（或其它原生模式）的模型菜单里选择 Antigravity / Codex 即可对话；派发 Codex / Antigravity 子对话与外部 `/btw` 时自动复用 DSH 内置的 `chat` 预设（不加载 DSH 本地文件/终端/技能工具，也不在模式菜单中增加多余项），派发 DeepSeek 子对话继续使用 `standard` 预设。旧配置中的 `presetId: "external-agent"` 自动迁移为 `chat`。
+- **斜杠命令按当前选中模型动态切换**：监听会话的 `model/selection` 事件，切到 Antigravity 时挂载外部 `/compact` 与 Antigravity 专属命令（`/boost`、`/swarm` 等），切到 Codex 时仅挂载 Codex `/compact`（不再混入 Antigravity 命令），切回 DeepSeek 时立即卸载全部外部命令、完整还原原生命令。
+- **懒挂载 `/btw` 父会话守卫**：仅在真正发起 `/btw` 时才为父会话挂载静默回传守卫，不再对普通标准模式会话包装 `followup`/`steer`/`inject`。
+
 #### DSH 0.3 适配
 - **支持 DSH `0.3.0-rc.1+` 与 Node 24+**：版本要求更新为 `engines.dsh >=0.3.0-rc.1 <0.4.0` 与 `engines.node ^24.22.3 || >=26.13.1`。
 - **修复外部引擎工具轨迹写入**：优先从 `@deepseek-ai/dsh-session-store` 解析 `appendPluginRecord`，恢复外部引擎调用在折叠抽屉中的结构化工具行与变更卡片。
@@ -21,6 +26,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **Antigravity 报 429 后能记下主机的额度冷却了**：之前回调里引用了一个未声明的变量，报错被吞掉，冷却状态没有写入。
 
 ### English
+
+#### Simplified Preset & Lower Standard-Mode Footprint
+- **Removed the separate `External Agent` preset**: select Antigravity or Codex directly from the model picker in Standard (or any native) mode. Delegated Codex/Antigravity subagents and external `/btw` threads now use DSH's built-in `chat` preset (no DSH local file/shell/skill tools or extra preset in the picker), while DeepSeek subagents continue using `standard`. Existing configs with `presetId: "external-agent"` migrate automatically to `chat`.
+- **Model-driven slash commands**: listen for `model/selection` events so Antigravity gets `/compact` plus Antigravity commands, Codex gets only Codex `/compact` (no Antigravity command clutter), and switching back to DeepSeek disposes all external commands cleanly.
+- **Lazy `/btw` settlement guard**: attach the parent wakeup guard only when a `[BTW]` side thread is actually opened, leaving ordinary Standard-mode sessions untouched.
 
 #### DSH 0.3 Compatibility
 - **Support DSH `0.3.0-rc.1+` and Node 24+**: updated `engines.dsh` to `>=0.3.0-rc.1 <0.4.0` and `engines.node` to `^24.22.3 || >=26.13.1`.

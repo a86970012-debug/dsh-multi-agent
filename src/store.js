@@ -4,7 +4,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 export const PLUGIN_DATA_SUBDIR = path.join('plugins-data', 'dsh-multi-agent');
-export const DEFAULT_PRESET_ID = 'external-agent';
+export const DEFAULT_PRESET_ID = 'chat';
+const RETIRED_EXTERNAL_PRESET_ID = 'external-agent';
 export const DEFAULT_ANTIGRAVITY_MODEL = 'gemini-4-neon';
 export const DEFAULT_ANTIGRAVITY_EFFORT = 'high';
 export const DEFAULT_CODEX_MODEL = 'gpt-6.2-sol';
@@ -387,9 +388,14 @@ export class BridgeStore {
     const rawAg = raw.engines?.antigravity && typeof raw.engines.antigravity === 'object' ? raw.engines.antigravity : {};
     const rawCx = raw.engines?.codex && typeof raw.engines.codex === 'object' ? raw.engines.codex : {};
 
+    const rawPresetId = typeof raw.presetId === 'string' ? raw.presetId.trim() : '';
+    const migratedPresetId = rawPresetId && rawPresetId !== RETIRED_EXTERNAL_PRESET_ID
+      ? rawPresetId
+      : defaults.presetId;
+
     const merged = {
       version: 1,
-      presetId: this.presetIdOverride || (typeof raw.presetId === 'string' && raw.presetId.trim() ? raw.presetId.trim() : defaults.presetId),
+      presetId: this.presetIdOverride || migratedPresetId,
       engines: {
         antigravity: {
           ...defaults.engines.antigravity,

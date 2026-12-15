@@ -100,16 +100,28 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     let registeredAdapter = null;
     let registeredProviders = null;
 
+    const registeredCmds = new Map();
+    const origFollowup = () => {};
     const fakeAgent = {
       id: 'sess-blank',
       session: { id: 'sess-blank', header: { cwd: tmpRoot } },
       _model: { provider: 'deepseek', model: 'deepseek-chat' },
+      followup: origFollowup,
       model: {
         current() { return fakeAgent._model; },
         select(sel) { fakeAgent._model = sel; },
       },
+      ctx: {
+        commands: {
+          find(_agent, name) { return name === 'plan' ? { name: 'plan' } : undefined; },
+          register(def) {
+            registeredCmds.set(def.name, def);
+            return () => registeredCmds.delete(def.name);
+          },
+        },
+      },
     };
-    let activePreset = 'default';
+    let activePreset = 'standard';
 
     const mockCtx = {
       logger: { info() {}, warn() {}, error() {} },
@@ -129,7 +141,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
       },
       agentPresets: {
         presetForSession() { return activePreset; },
-        list() { return [{ id: 'default' }, { id: 'external-agent' }]; },
+        list() { return [{ id: 'standard' }, { id: 'chat' }]; },
         async select(_agent, presetId) { activePreset = presetId; },
       },
       connection: {
@@ -224,29 +236,37 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
       assert.equal(new BridgeStore({ dataDir }).getConfig().ui.showSidebarEntry, showSidebarEntry);
     }
 
-    // Test blank-session sync: switching preset to external-agent switches model to antigravity
-    activePreset = 'external-agent';
-    for (const fn of eventListeners.get('agent-preset/selected') || []) {
-      fn('sess-blank', 'external-agent');
-    }
-    await new Promise((r) => setTimeout(r, 70));
-    assert.equal(fakeAgent._model.provider, 'antigravity');
+    // Creating an ordinary Standard-mode session leaves followup unwrapped (lazy /btw guard)
+    // and registers ZERO extra commands when subagents are not supported/enabled
+    for (const fn of eventListeners.get('agent/created') || []) fn({ agent: fakeAgent });
+    assert.equal(fakeAgent.followup, origFollowup, 'ordinary sessions must not wrap agent.followup eagerly');
+    assert.equal(registeredCmds.size, 0);
+    assert.equal(fakeAgent._model.provider, 'deepseek');
 
-    // Switching back to standard preset keeps the user's selected external model (no forced pull-back)
-    activePreset = 'standard';
-    for (const fn of eventListeners.get('agent-preset/selected') || []) {
-      fn('sess-blank', 'standard');
-    }
-    await new Promise((r) => setTimeout(r, 70));
-    assert.equal(fakeAgent._model.provider, 'antigravity');
-
-    // Selecting antigravity model on a blank standard session keeps standard preset
+    // Selecting antigravity model inside standard mode keeps standard preset and binds AG commands dynamically
     fakeAgent._model = { provider: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' };
     for (const fn of eventListeners.get('session/event') || []) {
       fn(fakeAgent.session, { type: 'model/selection', data: { provider: 'antigravity', model: 'gemini-4-neon' } });
     }
-    await new Promise((r) => setTimeout(r, 70));
     assert.equal(activePreset, 'standard');
+    assert.ok(registeredCmds.has('compact'));
+    assert.ok(registeredCmds.has('boost'));
+    assert.equal(registeredCmds.has('plan'), false);
+
+    // Switching to Codex drops Antigravity commands while keeping Codex /compact
+    fakeAgent._model = { provider: 'codex', model: 'gpt-6.2-sol', reasoningEffort: 'low' };
+    for (const fn of eventListeners.get('session/event') || []) {
+      fn(fakeAgent.session, { type: 'model/selection', data: { provider: 'codex', model: 'gpt-6.2-sol' } });
+    }
+    assert.ok(registeredCmds.has('compact'));
+    assert.equal(registeredCmds.has('boost'), false);
+
+    // Switching back to DeepSeek removes all external commands cleanly
+    fakeAgent._model = { provider: 'deepseek', model: 'deepseek-chat' };
+    for (const fn of eventListeners.get('session/event') || []) {
+      fn(fakeAgent.session, { type: 'model/selection', data: { provider: 'deepseek', model: 'deepseek-chat' } });
+    }
+    assert.equal(registeredCmds.size, 0);
 
     // External model inside standard preset is NOT blocked by preset guard (proceeds to auth check)
     const prepared = await registeredAdapter.prepareCall('antigravity', 'gemini-4-neon');
@@ -287,17 +307,28 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     const openedSubagents = [];
     let btwSpawnCalls = 0;
     let compactCalls = 0;
+    let codexCompactCalls = 0;
 
-    const fakeDriver = {
+    const fakeAgDriver = {
+      providerId: 'antigravity',
       isEnabled: () => true,
       async runCompact({ instructions }) {
         compactCalls++;
         return { text: `COMPACTED: ${instructions || 'default'}` };
       },
     };
+    const fakeCodexDriver = {
+      providerId: 'codex',
+      isEnabled: () => true,
+      async runCompact({ instructions }) {
+        codexCompactCalls++;
+        return { text: `CODEX_COMPACTED: ${instructions || 'default'}` };
+      },
+    };
 
+    let canBtw = true;
     const fakeSubagentBridge = {
-      canSpawnNativeBtw: () => true,
+      canSpawnNativeBtw: () => canBtw,
       async spawnBtwNode(parentSid, opts) {
         btwSpawnCalls++;
         return {
@@ -311,9 +342,11 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
       },
     };
 
+    let activeModel = { provider: 'deepseek-account', model: 'deepseek-chat' };
     const fakeAgent = {
       id: 'sess-cmd',
       session: { id: 'sess-cmd' },
+      model: { current: () => activeModel },
       steer(msg) { steered.push(msg); },
       ctx: {
         inject(deps, cb) {
@@ -343,17 +376,32 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     const bridge = new CommandsBridge({
       ctx: {},
       store,
-      driver: fakeDriver,
+      drivers: [fakeAgDriver, fakeCodexDriver],
       subagentBridge: fakeSubagentBridge,
       onOpenSubagent: (ev) => openedSubagents.push(ev),
     });
 
-    // Standard preset -> binds only /btw and /btw-back (onlyIfMissing), never /compact, /goal, or ACP commands
-    bridge.syncAgent(fakeAgent, 'standard');
+    // 1. Native model with cross-engine subagents OFF -> ZERO commands registered
+    canBtw = false;
+    bridge.syncAgent(fakeAgent);
+    assert.equal(registered.size, 0);
+
+    // 2. Native model with subagents ON -> binds only /btw and /btw-back (never /compact, /goal, or ACP commands)
+    canBtw = true;
+    bridge.syncAgent(fakeAgent);
     assert.deepEqual([...registered.keys()].sort(), ['btw', 'btw-back']);
 
-    // External preset -> binds /btw, /compact, /goal, /grill-me, /learn, /boost, etc.
-    bridge.syncAgent(fakeAgent, 'external-agent');
+    // 3. Codex model -> binds /compact (+ /btw) without Antigravity command clutter, preserving native /plan
+    activeModel = { provider: 'codex', model: 'gpt-6.2-sol' };
+    bridge.syncAgent(fakeAgent);
+    assert.deepEqual([...registered.keys()].sort(), ['btw', 'btw-back', 'compact']);
+    const cxComp = await registered.get('compact').handler({ agent: fakeAgent, rawInput: 'short' });
+    assert.equal(cxComp.text, 'CODEX_COMPACTED: short');
+    assert.equal(codexCompactCalls, 1);
+
+    // 4. Antigravity model -> binds /btw, /compact, /goal, /grill-me, /learn, /boost, etc.
+    activeModel = { provider: 'antigravity', model: 'gemini-4-neon' };
+    bridge.syncAgent(fakeAgent);
     assert.ok(registered.has('btw'));
     assert.ok(registered.has('compact'));
     assert.ok(registered.has('goal'));
@@ -372,7 +420,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     assert.equal(openedSubagents.length, 1);
     assert.equal(openedSubagents[0].childId, 'btw-child-1');
 
-    // Test /compact
+    // Test /compact routes to Antigravity (not Codex)
     const compOk = await registered.get('compact').handler({ agent: fakeAgent, rawInput: 'keep formulas' });
     assert.equal(compOk.kind, 'success');
     assert.equal(compOk.text, 'COMPACTED: keep formulas');
@@ -384,7 +432,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     assert.equal(steered.length, 1);
     assert.equal(steered[0].content[0].text, '/grill-me design auth');
 
-    // Test dynamic available_commands_update adds new custom skill command
+    // Test dynamic available_commands_update adds new custom skill command on Antigravity
     bridge.updateAdvertisedCommands([
       { name: 'custom-physics-skill', description: 'Run physics workflow' },
       { name: 'plan', description: 'Should stay reserved' },
@@ -392,19 +440,20 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     assert.ok(registered.has('custom-physics-skill'));
     assert.equal(registered.has('plan'), false);
 
-    // Switching back to standard preset keeps only /btw and /btw-back and drops external commands
-    bridge.syncAgent(fakeAgent, 'standard');
+    // 5. Switching back to native model drops all external commands and keeps only /btw and /btw-back
+    activeModel = { provider: 'deepseek-account', model: 'deepseek-chat' };
+    bridge.syncAgent(fakeAgent);
     assert.deepEqual([...registered.keys()].sort(), ['btw', 'btw-back']);
 
-    // Dynamic available_commands_update must NOT promote a native-preset agent to full external commands
+    // Dynamic available_commands_update must NOT promote a native-model agent to Antigravity commands
     bridge.updateAdvertisedCommands([
-      { name: 'another-acp-skill', description: 'Should not appear on standard preset' },
+      { name: 'another-acp-skill', description: 'Should not appear on native model' },
     ]);
     assert.deepEqual([...registered.keys()].sort(), ['btw', 'btw-back']);
 
-    // BTW child sessions do not receive /btw in native presets
+    // BTW child sessions do not receive /btw
     fakeSubagentBridge.isBtwChild = (id) => id === 'sess-cmd';
-    bridge.syncAgent(fakeAgent, 'standard');
+    bridge.syncAgent(fakeAgent);
     assert.equal(registered.size, 0);
     bridge.dispose();
   });

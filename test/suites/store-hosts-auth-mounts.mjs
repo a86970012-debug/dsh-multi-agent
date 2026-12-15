@@ -68,9 +68,15 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
 
     const dataDir = path.join(tmpRoot, 'store-1');
     const store = new BridgeStore({ dataDir });
-    assert.equal(store.getPresetId(), 'external-agent');
+    assert.equal(store.getPresetId(), 'chat');
     assert.equal(store.getHosts().length, 1);
     assert.equal(store.getHosts()[0].id, 'local');
+
+    // Legacy saved `presetId: "external-agent"` migrates cleanly to built-in `chat`
+    const legacyDir = path.join(tmpRoot, 'store-legacy-preset');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'config.json'), JSON.stringify({ version: 1, presetId: 'external-agent' }), 'utf8');
+    assert.equal(new BridgeStore({ dataDir: legacyDir }).getPresetId(), 'chat');
 
     const added = store.upsertHost({
       name: 'GPU Server',

@@ -52,7 +52,7 @@ dsh plugin --profile <profile> add https://github.com/gufch3/dsh-multi-agent/rel
 
 1. 打开 **设置 → 外部 Agent**，启用已安装的引擎并选择默认模型与思考强度（模型列表会自动从 CLI 刷新）。
 2. 在 **主机** 里展开本机或添加 SSH 主机，点击 **探测** 后完成登录（Codex 支持浏览器 OAuth、设备码和 API Key），登录后即可在卡片下方看到实时额度。
-3. 点左侧栏 **添加工作区** 选择本机或 SSH 目录，新建 **External Agent** 对话即可开始使用。
+3. 点左侧栏 **添加工作区** 选择本机或 SSH 目录，在 **标准模式** 下直接选择 Antigravity 或 Codex 模型即可开始使用。
 
 ## 前置条件
 

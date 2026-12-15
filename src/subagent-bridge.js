@@ -665,7 +665,7 @@ export class SubagentBridge {
   }
 
   async _listStandardPresets() {
-    const extId = this.store.getPresetId();
+    const preferredExtId = this.store.getPresetId();
     const presetsSvc = this._getCtxService('agentPresets');
     let list = [];
     if (typeof presetsSvc?.list === 'function') {
@@ -675,11 +675,20 @@ export class SubagentBridge {
         else if (raw && typeof raw[Symbol.iterator] === 'function') list = [...raw];
       } catch {}
     }
-    const standard = list.filter((p) => p?.id && p.id !== extId);
+    const nonRetired = list.filter((p) => p?.id && p.id !== 'external-agent');
+    const codingPresets = nonRetired.filter((p) => p.id !== 'chat');
+    const standard = codingPresets.length > 0 ? codingPresets : nonRetired;
     const defaultStandard = standard.find((p) => p.id === 'standard')
       || standard.find((p) => p.id === 'default')
       || standard[0]
       || null;
+    // External CLI children (Codex / Antigravity) bring their own CLI tools and do not need DSH
+    // local file/shell/skill plugins: prefer DSH's lightweight built-in `chat` preset (or any
+    // explicitly configured existing preset), falling back to `defaultStandard` if absent.
+    const extPreset = (preferredExtId && list.find((p) => p?.id === preferredExtId))
+      || list.find((p) => p?.id === 'chat')
+      || defaultStandard;
+    const extId = extPreset?.id || preferredExtId || 'chat';
     return { extId, all: list, standard, defaultStandard };
   }
 

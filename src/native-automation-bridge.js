@@ -422,10 +422,10 @@ export class NativeAutomationBridge {
       target = { kind: 'session', sessionId: parentSessionId };
     } else if (targetMode === 'new_once' || targetMode === 'new') {
       const cwd = String(args.cwd || parentAgent?.session?.header?.cwd || '').trim();
+      const parentPreset = this.ctx?.agentPresets?.presetForSession?.(parentAgent?.session);
       const preset = String(
         args.preset ||
-        this.ctx?.agentPresets?.presetForSession?.(parentAgent?.session) ||
-        this.store?.getPresetId?.() ||
+        (parentPreset && parentPreset !== 'external-agent' ? parentPreset : '') ||
         ''
       ).trim();
       target = {

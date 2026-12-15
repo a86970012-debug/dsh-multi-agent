@@ -334,47 +334,6 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
     }
   });
 
-  // --- Blank-session default external model selection (no forced pull-back) ---
-  const syncingSessions = new Set();
-
-  const isBlankSession = (agent) => {
-    if (!agent?.session) return false;
-    try {
-      const boundary = ctx.agents?.turnBoundaryOf?.(agent.session);
-      return !boundary || (boundary.openTurnStartSeq === null && boundary.lastTurn === 0);
-    } catch {
-      return false;
-    }
-  };
-
-  const getDefaultExternalSelection = () => {
-    if (antigravity.isEnabled()) return antigravity.getDefaultSelection();
-    if (codex.isEnabled()) return codex.getDefaultSelection();
-    return null;
-  };
-
-  const withSyncGuard = (sid, fn) => {
-    if (!sid || syncingSessions.has(sid)) return;
-    syncingSessions.add(sid);
-    Promise.resolve()
-      .then(fn)
-      .catch(() => {})
-      .finally(() => {
-        setTimeout(() => syncingSessions.delete(sid), 50);
-      });
-  };
-
-  const ensureModelMatchesPreset = async (agent, presetId) => {
-    if (!agent || !isBlankSession(agent)) return;
-    const extPresetId = store.getPresetId();
-    if (presetId !== extPresetId) return;
-    const cur = agent.model?.current?.();
-    if (!cur?.provider || !externalProviders.has(cur.provider)) {
-      const extSel = getDefaultExternalSelection();
-      if (extSel) agent.model?.select?.(extSel);
-    }
-  };
-
   // A `[BTW]` side thread, and a standalone session forked from it, take the permission preset of the
   // conversation the side thread was opened from (DSH native `permissionPresets`); an unloaded origin or a
   // `custom` preset falls back to the profile default.
@@ -404,16 +363,9 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
       const agent = ev?.agent || ev;
       if (!agent?.session) return;
       const sid = String(agent.id || agent.session.id || '');
-      const pid = ctx.agentPresets?.presetForSession?.(agent.session) ?? null;
-      commandsBridge.syncAgent(agent, pid);
+      commandsBridge.syncAgent(agent);
 
-      // 1. Install silent settlement guard on non-subagent parent agents so follow-up
-      //    turns inside `[BTW]` tabs never wake up or pollute the parent conversation.
-      if (agent.session.header?.origin !== 'subagent') {
-        subagentBridge.installParentBtwSettlementGuard(agent);
-      }
-
-      // 2. Immediately stamp the durable session title for managed subagents & `[BTW]` children
+      // 1. Immediately stamp the durable session title for managed subagents & `[BTW]` children
       //    so right-sidebar tabs and `任务管理` nodes show readable labels instead of raw UUIDs;
       //    for DSH-native (`target === 'dsh'`) `[BTW]` children, inject parent conversation snapshot
       //    as a collapsed plugin context message before turn 1 claims input.
@@ -425,6 +377,12 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         } catch {}
       }
       if (btwMeta) {
+        // Lazily guard the origin parent agent only when a `[BTW]` child actually exists,
+        // leaving ordinary Standard-mode sessions completely untouched.
+        const parentAgent = btwMeta.parentSessionId ? ctx.agents?.get?.(btwMeta.parentSessionId) : null;
+        if (parentAgent && parentAgent.session?.header?.origin !== 'subagent') {
+          subagentBridge.installParentBtwSettlementGuard(parentAgent);
+        }
         // A side thread continues the origin conversation with the same permissions. DSH already delegates
         // the sandbox to a child session; this adds that conversation's preset with its approval policy.
         // Plan mode is not carried over: nothing inside a side thread can switch it off again.
@@ -484,11 +442,6 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
           }
         }
       }
-
-      if (!isBlankSession(agent)) return;
-      // Never override preset/model on managed DSH subagent child sessions
-      if (subagentBridge.isChildSession(agent, sid)) return;
-      withSyncGuard(sid, () => ensureModelMatchesPreset(agent, pid));
     } catch {}
   });
 
@@ -505,14 +458,22 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
     } catch {}
   });
 
-  ctx.on('agent-preset/selected', (sessionOrId, presetId) => {
+  ctx.on('agent-preset/selected', (sessionOrId) => {
     try {
       const sid = typeof sessionOrId === 'string' ? sessionOrId : sessionOrId?.id;
       const agent = sid ? ctx.agents.get(sid) : undefined;
-      if (!agent) return;
-      commandsBridge.syncAgent(agent, presetId);
-      if (!isBlankSession(agent) || subagentBridge.isChildSession(agent, sid)) return;
-      withSyncGuard(sid, () => ensureModelMatchesPreset(agent, presetId));
+      if (agent) commandsBridge.syncAgent(agent);
+    } catch {}
+  });
+
+  // Dynamically re-bind slash commands whenever the user switches models mid-session
+  // (e.g. DeepSeek <-> Codex <-> Antigravity inside Standard mode).
+  ctx.on('session/event', (session, event) => {
+    try {
+      if (event?.type !== 'model/selection') return;
+      const sid = session?.id ? String(session.id) : '';
+      const agent = sid ? ctx.agents?.get?.(sid) : undefined;
+      if (agent) commandsBridge.syncAgent(agent);
     } catch {}
   });
 

@@ -106,12 +106,17 @@ function normalizeAdvertisedCommands(list = []) {
 }
 
 /**
- * Manages per-agent scoped slash commands for External Agent and native presets.
+ * Manages per-agent scoped slash commands dynamically by active model provider.
  *
- * Uses DSH's `agent.ctx` scoped command layer so:
- *  - Inside External Agent sessions, `/compact`, `/btw`, `/btw-back`, and ACP commands are bound;
- *  - Inside native DSH presets (`standard`, `ptc`, `minimal`, etc.), only `/btw` and `/btw-back`
- *    are bound with `onlyIfMissing` so native `/compact`, `/goal`, and `/plan` stay untouched.
+ * Uses DSH's `agent.ctx` scoped command layer (child of the preset layer) so:
+ *  - When the active model is Antigravity, external `/compact` (shadowing native)
+ *    plus Antigravity ACP commands (`/boost`, `/swarm`, `/grill-me`, etc.) are bound;
+ *  - When the active model is Codex, external `/compact` (shadowing native) and a
+ *    `onlyIfMissing` `/plan` fallback are bound without Antigravity command clutter;
+ *  - When switched back to a native DSH model (e.g. DeepSeek), all external commands
+ *    are disposed immediately so native `/compact`, `/goal`, and `/plan` take over;
+ *  - `/btw` and `/btw-back` are bound only when cross-engine subagents are enabled
+ *    and the session is not itself a `[BTW]` child.
  */
 export class CommandsBridge {
   constructor({ ctx, store, driver = null, drivers = null, onOpenSubagent = null, subagentBridge = null, logger = console }) {
@@ -139,20 +144,28 @@ export class CommandsBridge {
     return Boolean(this.driver?.isEnabled?.());
   }
 
+  _resolveAgentProvider(agent) {
+    const modelProvider = String(agent?.model?.current?.()?.provider || '').trim();
+    if (modelProvider) return modelProvider;
+    const sid = String(agent?.id || agent?.session?.id || '').trim();
+    const linkEngine = sid ? String(this.store?.getLink?.(sid)?.engine || '').trim() : '';
+    return linkEngine;
+  }
+
   _resolveDriverForCompact(agent) {
     const pick = (id) => {
       if (!id) return null;
       const d = this.driversByProvider.get(id);
       return d && d.isEnabled?.() && typeof d.runCompact === 'function' ? d : null;
     };
+    const curProvider = agent?.model?.current?.()?.provider;
+    const fromModel = pick(curProvider);
+    if (fromModel) return fromModel;
+
     const sid = agent?.id || agent?.session?.id;
     const linkEngine = sid ? this.store?.getLink?.(sid)?.engine : null;
     const fromLink = pick(linkEngine);
     if (fromLink) return fromLink;
-
-    const curProvider = agent?.model?.current?.()?.provider;
-    const fromModel = pick(curProvider);
-    if (fromModel) return fromModel;
 
     for (const d of this.driversByProvider.values()) {
       if (d?.isEnabled?.() && typeof d.runCompact === 'function') return d;
@@ -160,131 +173,143 @@ export class CommandsBridge {
     return this.driver;
   }
 
-  _buildCommandSpecs({ includeExternalCommands = true } = {}) {
-    const specs = [
-      {
-        definitionId: 'dsh-agent-bridge:btw',
-        name: 'btw',
-        description: 'Open a [BTW] side conversation in the right sidebar inheriting this conversation’s permissions (supports @codex, @deepseek, @gemini, and @host)',
-        input: { hint: '[@codex/@deepseek/@gemini] [@host] <question>' },
-        onlyIfMissing: !includeExternalCommands,
-        handler: async ({ agent, rawInput }) => {
-          const raw = String(rawInput || '').trim();
-          const sid = String(agent?.id || agent?.session?.id || '');
-          if (!raw) {
-            return {
-              kind: 'error',
-              text: 'Usage: /btw [@codex | @deepseek | @gemini] [@host] <question> (opens a [BTW] side conversation in the right sidebar without modifying main history; inherits this conversation’s permissions).',
-            };
-          }
+  _buildCommandSpecs({
+    includeBtw = true,
+    includeCompact = false,
+    includeAntigravityCommands = false,
+    includeCodexPlanFallback = false,
+  } = {}) {
+    const specs = [];
+    if (includeBtw) {
+      specs.push(
+        {
+          definitionId: 'dsh-agent-bridge:btw',
+          name: 'btw',
+          description: 'Open a [BTW] side conversation in the right sidebar inheriting this conversation’s permissions (supports @codex, @deepseek, @gemini, and @host)',
+          input: { hint: '[@codex/@deepseek/@gemini] [@host] <question>' },
+          onlyIfMissing: true,
+          handler: async ({ agent, rawInput }) => {
+            const raw = String(rawInput || '').trim();
+            const sid = String(agent?.id || agent?.session?.id || '');
+            if (!raw) {
+              return {
+                kind: 'error',
+                text: 'Usage: /btw [@codex | @deepseek | @gemini] [@host] <question> (opens a [BTW] side conversation in the right sidebar without modifying main history; inherits this conversation’s permissions).',
+              };
+            }
 
-          if (!this.subagentBridge?.canSpawnNativeBtw?.() || !sid) {
-            return {
-              kind: 'error',
-              text: 'Native DSH subagent sessions are unavailable in this environment; cannot create a [BTW] side conversation.',
-            };
-          }
+            if (!this.subagentBridge?.canSpawnNativeBtw?.() || !sid) {
+              return {
+                kind: 'error',
+                text: 'Native DSH subagent sessions are unavailable in this environment; cannot create a [BTW] side conversation.',
+              };
+            }
 
-          const parsed = parseBtwCommandInput(raw, {
-            hosts: this.store?.getHosts?.() || [],
-            mounts: this.store?.getMounts?.() || [],
-          });
-          if (!parsed.question) {
-            return { kind: 'error', text: 'Usage: /btw [@codex | @deepseek | @gemini] [@host] <question>' };
-          }
-          try {
-            const res = await this.subagentBridge.spawnBtwNode(sid, {
-              question: parsed.question,
-              target: parsed.target,
-              explicitTarget: parsed.explicitTarget,
-              host: parsed.host || '',
-              workspace: parsed.workspace || '',
+            const parsed = parseBtwCommandInput(raw, {
+              hosts: this.store?.getHosts?.() || [],
+              mounts: this.store?.getMounts?.() || [],
             });
+            if (!parsed.question) {
+              return { kind: 'error', text: 'Usage: /btw [@codex | @deepseek | @gemini] [@host] <question>' };
+            }
             try {
-              this.onOpenSubagent?.({
-                sessionId: sid,
-                parentSessionId: sid,
-                childId: res.childId,
-                label: res.label,
-                target: res.target,
-                mode: res.mode || 'continuable',
+              const res = await this.subagentBridge.spawnBtwNode(sid, {
+                question: parsed.question,
+                target: parsed.target,
+                explicitTarget: parsed.explicitTarget,
+                host: parsed.host || '',
+                workspace: parsed.workspace || '',
               });
-            } catch {}
-            const engineName = res.target === 'codex'
-              ? 'Codex'
-              : res.target === 'antigravity'
-                ? 'Antigravity'
-                : 'DeepSeek';
-            const hostNote = res.isCrossHost && res.hostLabel ? ` @ ${res.hostLabel}` : '';
-            return {
-              kind: 'success',
-              text: `Opened side conversation "${res.label}" (${engineName}${hostNote} · ${res.model}) in the right sidebar.`,
-            };
-          } catch (err) {
-            return { kind: 'error', text: err?.message || String(err) };
-          }
+              try {
+                this.onOpenSubagent?.({
+                  sessionId: sid,
+                  parentSessionId: sid,
+                  childId: res.childId,
+                  label: res.label,
+                  target: res.target,
+                  mode: res.mode || 'continuable',
+                });
+              } catch {}
+              const engineName = res.target === 'codex'
+                ? 'Codex'
+                : res.target === 'antigravity'
+                  ? 'Antigravity'
+                  : 'DeepSeek';
+              const hostNote = res.isCrossHost && res.hostLabel ? ` @ ${res.hostLabel}` : '';
+              return {
+                kind: 'success',
+                text: `Opened side conversation "${res.label}" (${engineName}${hostNote} · ${res.model}) in the right sidebar.`,
+              };
+            } catch (err) {
+              return { kind: 'error', text: err?.message || String(err) };
+            }
+          },
         },
-      },
-      {
-        definitionId: 'dsh-agent-bridge:btw-back',
-        name: 'btw-back',
-        description: 'Send the latest [BTW] side conversation answer back to the main conversation',
-        input: { hint: '[optional follow-up note for main thread]' },
-        onlyIfMissing: !includeExternalCommands,
-        handler: async ({ agent, rawInput }) => {
-          const sid = String(agent?.id || agent?.session?.id || '');
-          if (!this.subagentBridge || !sid) {
-            return { kind: 'error', text: 'Native [BTW] side conversations are unavailable in this environment.' };
-          }
-          const latest = this.subagentBridge.getLatestBtwNodeForParent(sid);
-          if (!latest?.childId) {
-            return { kind: 'error', text: 'No [BTW] side conversation exists in this thread yet. Start one with `/btw <question>`.' };
-          }
-          try {
-            const res = await this.subagentBridge.sendBtwNodeToParent({
-              childId: latest.childId,
-              parentSessionId: sid,
-              note: String(rawInput || '').trim(),
-            });
-            return {
-              kind: 'success',
-              text: `Sent summary from "${res.label}" back to the current conversation.`,
-            };
-          } catch (err) {
-            return { kind: 'error', text: err?.message || String(err) };
-          }
+        {
+          definitionId: 'dsh-agent-bridge:btw-back',
+          name: 'btw-back',
+          description: 'Send the latest [BTW] side conversation answer back to the main conversation',
+          input: { hint: '[optional follow-up note for main thread]' },
+          onlyIfMissing: true,
+          handler: async ({ agent, rawInput }) => {
+            const sid = String(agent?.id || agent?.session?.id || '');
+            if (!this.subagentBridge || !sid) {
+              return { kind: 'error', text: 'Native [BTW] side conversations are unavailable in this environment.' };
+            }
+            const latest = this.subagentBridge.getLatestBtwNodeForParent(sid);
+            if (!latest?.childId) {
+              return { kind: 'error', text: 'No [BTW] side conversation exists in this thread yet. Start one with `/btw <question>`.' };
+            }
+            try {
+              const res = await this.subagentBridge.sendBtwNodeToParent({
+                childId: latest.childId,
+                parentSessionId: sid,
+                note: String(rawInput || '').trim(),
+              });
+              return {
+                kind: 'success',
+                text: `Sent summary from "${res.label}" back to the current conversation.`,
+              };
+            } catch (err) {
+              return { kind: 'error', text: err?.message || String(err) };
+            }
+          },
         },
-      },
-    ];
-
-    if (!includeExternalCommands) {
-      return specs;
+      );
     }
 
-    specs.push({
-      definitionId: 'dsh-agent-bridge:compact',
-      name: 'compact',
-      description: 'Compact the current external agent (Antigravity / Codex) conversation context',
-      input: { hint: '[optional focus to preserve]' },
-      handler: async ({ agent, rawInput, signal }) => {
-        try {
-          const targetDriver = this._resolveDriverForCompact(agent);
-          if (!targetDriver || typeof targetDriver.runCompact !== 'function') {
-            return { kind: 'error', text: 'No enabled external agent engine supports /compact.' };
+    if (includeCompact) {
+      specs.push({
+        definitionId: 'dsh-agent-bridge:compact',
+        name: 'compact',
+        description: 'Compact the current external agent (Antigravity / Codex) conversation context',
+        input: { hint: '[optional focus to preserve]' },
+        handler: async ({ agent, rawInput, signal }) => {
+          try {
+            const targetDriver = this._resolveDriverForCompact(agent);
+            if (!targetDriver || typeof targetDriver.runCompact !== 'function') {
+              return { kind: 'error', text: 'No enabled external agent engine supports /compact.' };
+            }
+            const res = await targetDriver.runCompact({
+              agent,
+              instructions: String(rawInput || '').trim(),
+              signal,
+            });
+            return { kind: 'success', text: res.text };
+          } catch (err) {
+            return { kind: 'error', text: err?.message || String(err) };
           }
-          const res = await targetDriver.runCompact({
-            agent,
-            instructions: String(rawInput || '').trim(),
-            signal,
-          });
-          return { kind: 'success', text: res.text };
-        } catch (err) {
-          return { kind: 'error', text: err?.message || String(err) };
-        }
-      },
-    });
+        },
+      });
+    }
 
-    for (const cmd of this.dynamicCommands) {
+    const extraCommands = includeAntigravityCommands
+      ? this.dynamicCommands
+      : (includeCodexPlanFallback
+          ? this.dynamicCommands.filter((c) => c.name === 'plan')
+          : []);
+
+    for (const cmd of extraCommands) {
       specs.push({
         definitionId: `dsh-agent-bridge:acp:${cmd.name}`,
         name: cmd.name,
@@ -357,19 +382,20 @@ export class CommandsBridge {
     const nextSig = next.map((c) => c.name).sort().join(',');
     if (prevSig === nextSig) return;
     this.dynamicCommands = next;
-    // Re-sync already bound External Agent sessions so newly discovered skills/commands appear in `/` popup
+    // Re-sync already bound Antigravity sessions so newly discovered skills/commands appear in `/` popup
     for (const [agent, entry] of [...this.boundAgents.entries()]) {
-      if (entry?.mode === 'full') {
-        this.syncAgent(agent, this.store.getPresetId(), { force: true });
+      if (entry?.mode === 'antigravity') {
+        this.syncAgent(agent, { force: true });
       }
     }
   }
 
-  _registerOnAgent(agent, { includeExternalCommands = true } = {}) {
+  _registerOnAgent(agent, specOptions = {}) {
     const agentCtx = agent?.ctx;
     if (!agentCtx) return null;
 
-    const specs = this._buildCommandSpecs({ includeExternalCommands });
+    const specs = this._buildCommandSpecs(specOptions);
+    if (specs.length === 0) return null;
     const disposers = [];
 
     const registerAll = (cmdService, target) => {
@@ -413,27 +439,38 @@ export class CommandsBridge {
     };
   }
 
-  syncAgent(agent, presetIdOverride = undefined, { force = false } = {}) {
+  syncAgent(agent, optionsOrLegacyPreset = undefined, maybeOptions = undefined) {
     if (!agent) return;
-    const extPresetId = this.store.getPresetId();
-    const presetId = presetIdOverride !== undefined
-      ? presetIdOverride
-      : (agent.session ? this.ctx?.agentPresets?.presetForSession?.(agent.session) : null);
+    const opts = (optionsOrLegacyPreset && typeof optionsOrLegacyPreset === 'object')
+      ? optionsOrLegacyPreset
+      : (maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {});
+    const force = Boolean(opts.force);
 
     const sid = String(agent.id || agent.session?.id || '');
-    const enabled = this._anyDriverEnabled();
-    const isExternalPreset = presetId === extPresetId;
+    const anyEnabled = this._anyDriverEnabled();
     const isBtwChild = Boolean(sid && this.subagentBridge?.isBtwChild?.(sid));
-    const mode = !enabled
-      ? 'none'
-      : isExternalPreset
-        ? 'full'
-        : (!isBtwChild && this.subagentBridge?.canSpawnNativeBtw?.() ? 'btw-only' : 'none');
+    const provider = this._resolveAgentProvider(agent);
+    const activeDriver = provider ? this.driversByProvider.get(provider) : null;
+    const isActiveExternal = Boolean(activeDriver && activeDriver.isEnabled?.());
+    const includeBtw = Boolean(anyEnabled && !isBtwChild && this.subagentBridge?.canSpawnNativeBtw?.());
+    const includeCompact = isActiveExternal;
+    const includeAntigravityCommands = isActiveExternal && provider === 'antigravity';
+    const includeCodexPlanFallback = isActiveExternal && provider === 'codex';
+
+    const mode = includeAntigravityCommands
+      ? 'antigravity'
+      : includeCodexPlanFallback
+        ? 'codex'
+        : includeCompact
+          ? 'external'
+          : includeBtw
+            ? 'btw-only'
+            : 'none';
 
     const existing = this.boundAgents.get(agent);
-    const sig = mode === 'full'
-      ? `full:${this.dynamicCommands.map((c) => c.name).sort().join(',')}`
-      : mode;
+    const sig = mode === 'antigravity'
+      ? `antigravity:btw=${includeBtw ? 1 : 0}:${this.dynamicCommands.map((c) => c.name).sort().join(',')}`
+      : `${mode}:btw=${includeBtw ? 1 : 0}`;
 
     if (mode === 'none') {
       if (existing) {
@@ -451,7 +488,12 @@ export class CommandsBridge {
       this.boundAgents.delete(agent);
     }
 
-    const dispose = this._registerOnAgent(agent, { includeExternalCommands: mode === 'full' });
+    const dispose = this._registerOnAgent(agent, {
+      includeBtw,
+      includeCompact,
+      includeAntigravityCommands,
+      includeCodexPlanFallback,
+    });
     if (dispose) {
       this.boundAgents.set(agent, { dispose, signature: sig, mode });
     }

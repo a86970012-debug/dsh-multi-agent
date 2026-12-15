@@ -52,7 +52,7 @@ You can also search for `@gufch3/dsh-multi-agent` in `dshmarket` ([DSH Plugin Ma
 
 1. Open **Settings → External Agents**, enable your installed engine(s), and choose default models and reasoning efforts (model lists refresh automatically from the CLI).
 2. Under **Hosts**, open Local or add an SSH host, click **Test**, and sign in (Codex supports browser OAuth, device code, and API key). Live quota meters appear below each signed-in engine.
-3. Click **Add workspace**, pick a local or SSH folder, and open an **External Agent** conversation.
+3. Click **Add workspace**, pick a local or SSH folder, and select an Antigravity or Codex model directly in **Standard** mode.
 
 ## Requirements
 

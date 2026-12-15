@@ -60,8 +60,8 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       agents: { get: (id) => (id === 'parent-sess-1' ? parentAgent : null) },
       agentPresets: {
         list: async () => [
-          { id: 'default', name: 'Default' },
-          { id: 'external-agent', name: 'External Agent' },
+          { id: 'standard', name: 'Standard' },
+          { id: 'chat', name: 'Chat' },
         ],
       },
       llm: {
@@ -203,7 +203,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       });
       const cxJson = JSON.parse(cxRes.result.content[0].text);
       assert.equal(cxJson.ok, true);
-      assert.equal(cxJson.output, 'CHILD_DONE:codex:gpt-6.2-sol:external-agent');
+      assert.equal(cxJson.output, 'CHILD_DONE:codex:gpt-6.2-sol:chat');
       assert.equal(bridge.isManagedChild(cxJson.childId), true);
 
       // Call dsh_spawn_subagent -> DSH native DeepSeek (explicit sync wait=true)
@@ -213,7 +213,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       });
       const dsJson = JSON.parse(dsRes.result.content[0].text);
       assert.equal(dsJson.ok, true);
-      assert.equal(dsJson.output, 'CHILD_DONE:deepseek-account:deepseek-reasoner:default');
+      assert.equal(dsJson.output, 'CHILD_DONE:deepseek-account:deepseek-reasoner:standard');
 
       // Call dsh_spawn_subagent -> Antigravity (regression for P0-1 baseModel vs baseModelId)
       const agRes = await rpc(7, 'tools/call', {
@@ -222,7 +222,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       });
       const agJson = JSON.parse(agRes.result.content[0].text);
       assert.equal(agJson.ok, true);
-      assert.equal(agJson.output, 'CHILD_DONE:antigravity:claude-opus-5-5:external-agent');
+      assert.equal(agJson.output, 'CHILD_DONE:antigravity:claude-opus-5-5:chat');
       assert.equal(bridge.isManagedChild(agJson.childId), true);
 
       // List subagents
@@ -2337,7 +2337,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       },
       agentPresets: {
         presetForSession() { return 'standard'; },
-        list() { return [{ id: 'ptc' }, { id: 'default' }, { id: 'standard' }, { id: 'external-agent' }]; },
+        list() { return [{ id: 'ptc' }, { id: 'chat' }, { id: 'standard' }]; },
         async select() { presetSelectCalls++; },
       },
       subagents: {
@@ -2491,7 +2491,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
     assert.equal(spawnedRemote.isCrossHost, true);
     assert.equal(spawnedRemote.cwd, '/home/dev/work');
     assert.equal(spawnedRemote.delivery, 'parent');
-    assert.equal(startedActivations[0].agentPreset, 'external-agent');
+    assert.equal(startedActivations[0].agentPreset, 'chat');
     assert.equal(startedActivations[0].agentOptions.provider, 'codex');
     // Regression (L3 SUB-02): cross-host remote child prompt explicitly states it already runs on the target host
     assert.match(startedActivations[0].prompt[0].text, /already running directly on host "RemoteA" in "\/home\/dev\/work"/);
@@ -2574,7 +2574,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
           };
         }
         if (key === 'agentPresets') {
-          return { list: async () => [{ id: 'standard' }, { id: 'external-agent' }] };
+          return { list: async () => [{ id: 'standard' }, { id: 'chat' }] };
         }
         return undefined;
       },
@@ -2604,7 +2604,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
     const remoteBtw = await bridge.spawnBtwNode(parentAgent.id, { question: 'check remote logs', host: 'RemoteB' });
     assert.equal(remoteBtw.target, 'codex');
     assert.equal(remoteBtw.isRemote, true);
-    assert.equal(activations[1].agentPreset, 'external-agent');
+    assert.equal(activations[1].agentPreset, 'chat');
     assert.equal(activations[1].agentOptions.provider, 'codex');
   });
 
@@ -2674,7 +2674,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
           };
         }
         if (key === 'agentPresets') {
-          return { list: async () => [{ id: 'standard' }, { id: 'external-agent' }] };
+          return { list: async () => [{ id: 'standard' }, { id: 'chat' }] };
         }
         if (key === 'agentDefaultModel') {
           return { currentSelection: () => ({ provider: 'deepseek-account', model: 'deepseek-pro' }) };
