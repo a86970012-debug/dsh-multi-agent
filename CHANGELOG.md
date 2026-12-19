@@ -3,6 +3,18 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。  
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-19
+
+### 中文
+
+#### 修复
+- Codex 连续发送的多条消息现在分段显示。进度说明不再和最终答复连在一起，答复开头的 Markdown 标题也能正常显示。
+
+### English
+
+#### Fixed
+- DSH now displays consecutive Codex messages in separate text blocks. Progress updates no longer run into the final answer, and Markdown headings at the start of the answer render correctly.
+
 ## [0.1.3] - 2026-12-15
 
 ### 中文
