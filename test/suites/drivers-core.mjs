@@ -438,7 +438,12 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
           emit?.('item/reasoning/summaryTextDelta', { delta: 'Checking workspace...' });
           emit?.('item/started', { item: { id: 'it-1', type: 'commandExecution', command: 'ls -la', status: 'inProgress' } });
           emit?.('item/completed', { item: { id: 'it-1', type: 'commandExecution', command: 'ls -la', status: 'completed', exitCode: 0 } });
-          emit?.('item/agentMessage/delta', { delta: 'Codex reply OK' });
+          emit?.('item/agentMessage/delta', { itemId: 'msg-1', delta: 'Checking ' });
+          emit?.('item/agentMessage/delta', { itemId: 'msg-1', delta: 'files.' });
+          emit?.('item/completed', { item: { type: 'agentMessage', id: 'msg-1', text: 'Checking files.' } });
+          emit?.('item/completed', { item: { type: 'agentMessage', id: 'msg-2', text: 'Done.' } });
+          emit?.('item/agentMessage/delta', { itemId: 'msg-3', delta: '# Result\n\n' });
+          emit?.('item/agentMessage/delta', { itemId: 'msg-3', delta: 'Codex reply OK' });
           emit?.('thread/tokenUsage/updated', {
             tokenUsage: { last: { inputTokens: 1000, cachedInputTokens: 600, outputTokens: 120, totalTokens: 1120 } },
           });
@@ -490,6 +495,8 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(chunks.some((c) => c.type === 'reasoning-delta' && c.text.includes('Checking workspace')), true);
     assert.equal(chunks.some((c) => c.type === 'reasoning-delta' && c.text.includes('ls -la')), true);
     assert.equal(chunks.some((c) => c.type === 'text-delta' && c.text === 'Codex reply OK'), true);
+    const textBlocks = chunks.filter((c) => c.type === 'block-end' && c.block.type === 'text');
+    assert.deepEqual(textBlocks.map((c) => c.block.text), ['Checking files.', 'Done.', '# Result\n\nCodex reply OK']);
     const finish = chunks[chunks.length - 1];
     assert.equal(finish.type, 'finish');
     assert.equal(finish.reason.kind, 'stop');

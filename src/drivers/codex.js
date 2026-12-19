@@ -1226,11 +1226,13 @@ export class CodexDriver {
             if (!item) return;
             const phase = method === 'item/completed' ? 'completed' : 'started';
             if (item.type === 'agentMessage') {
-              if (phase === 'completed' && item.text && !receivedMessageDelta) {
+              if (phase !== 'completed') return;
+              if (item.text && !receivedMessageDelta) {
                 ensureText();
                 emitText(fileLinks.push(item.text));
               }
-              if (phase === 'completed') receivedMessageDelta = false;
+              closeText();
+              receivedMessageDelta = false;
               return;
             }
             const toolPayload = buildCodexToolEvent(item, phase, {
